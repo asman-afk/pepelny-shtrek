@@ -634,3 +634,66 @@ kbd {
   .site-card h3 { font-size:15px; }
   .site-card .button { padding-inline:6px; }
 }
+
+/* Foundry controls and extraction readout. */
+.extract-status {
+  position: absolute;
+  z-index: 2;
+  left: 8px;
+  bottom: 8px;
+  max-width: calc(100% - 20px);
+  min-width: 135px;
+  padding: 5px 7px;
+  border: 1px solid #648377;
+  background: #162520ed;
+  --cut-accent: #a6e7c7;
+  pointer-events: none;
+}
+#shop-prompt:not([hidden]) ~ .extract-status { bottom: 55px; }
+.extract-caption { display: flex; align-items: baseline; gap: 7px; font-size: 11px; line-height: 1.2; }
+.extract-caption > span { color: var(--cut-accent); font: 750 8px/1.2 var(--mono); letter-spacing: .10em; }
+.extract-caption > strong { font-weight: 650; }
+.extract-status .meter { margin-top: 4px; height: 3px; }
+.extract-status .meter > i { background: var(--cut-accent); }
+.extract-status[data-mode="clear"] { border-color: #c49e69; background: #3b2a22ed; --cut-accent: #ffd494; }
+.extract-status[data-status="hard"], .extract-status[data-status="full"] { border-color: #bf8178; --cut-accent: #ffae9c; }
+.touch-break { color: #ffce96; background: #3b282b; border-color: #8e6353; }
+.touch-break.is-held, .touch-break:active { background: #ffdba8; color: #282021; }
+.touch-tools { grid-template-columns: repeat(5,minmax(0,1fr)); }
+.upgrades .upgrade-group + .upgrade-group { margin-top: 9px; }
+.upgrade-group {
+  list-style: none;
+  margin: 7px 0 3px;
+  padding: 0 0 0 6px;
+  border-left: 2px solid #8f6a63;
+  color: var(--accent);
+  font: 750 9px/1.25 var(--mono);
+  letter-spacing: .10em;
+}
+.upgrade-group:first-child { margin-top: 0; }
+.upgrade-model { display: block; margin-top: 2px; color: var(--teal); font-size: 11px; }
+.upgrade-rail { display: flex; gap: 2px; max-width: 116px; margin-top: 4px; }
+.upgrade-rail i { display: block; width: 100%; height: 3px; background: #433440; }
+.upgrade-rail i.set { background: var(--teal); }
+.upgrade-rail i.next { background: #e4ab74; }
+.market-assay { margin-top: 7px; padding: 6px 7px; border-left: 2px solid #73b99f; background: #23352e; color: #daede4; font-size: 11px; }
+.market-assay strong { display: block; color: var(--teal); font-size: 11px; }
+.market-assay p { margin: 3px 0 0; color: #c3ddd0; }
+@media (max-width: 600px) and (orientation: portrait) {
+  .touch-pad { gap: 5px; }
+  .touch-tools { flex: 1; max-width: 240px; grid-template-columns: repeat(6,minmax(0,1fr)); }
+  .touch-tools .touch-key { grid-column: span 2; min-height: 42px; }
+  .touch-tools .touch-pulse, .touch-tools .touch-recall { grid-column: span 3; }
+  .touch-key small { font-size: 9px; }
+  .extract-status { left: 5px; bottom: 6px; min-width: 123px; }
+  .extract-caption { font-size: 10px; }
+}
+@media (max-width: 314px) and (orientation: portrait) {
+  .touch-motion .touch-key { min-width: 34px; }
+  .touch-tools .touch-key { min-width: 36px; }
+}
+@media (min-width: 600px) and (max-height: 520px) and (orientation: landscape) {
+  .touch-ui .touch-tools { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .touch-ui .touch-break { grid-column: span 2; }
+}
+.upgrade-gift { display: block; margin-top: 3px; color: #efd2a2; font-size: 10px; }

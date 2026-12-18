@@ -929,37 +929,277 @@ function generatePlanetChunk(cx,cy,cell,style,seed,level,sectors,plan) {
 
 return { PLANET_WIDTH, PLANET_HEIGHT, PLANET_SURFACE, CHUNK_SIZE, HOME_ID, HOME_WIDTH, HOME_HEIGHT, planetMix, planetChunkKey, sectorIndexAt, planPlanet, generatePlanetChunk };
 })();
+modules["terrain-art"] = (() => {
+const { MAT } = modules["world-legacy"];
+
+// Macro colours are hand-tuned for the cutaway: solids sit a deliberate step
+// above the cavern backdrop. Quartz, copper and signal ores keep their own
+// profiles even as the host rock changes colour.
+const TERRAIN_BIOMES = Object.freeze([
+  {id:'coal',    mode:0, interval:13, span:17, dirt:0x64483e, rock:0x453c46, basalt:0x3b303e, deep:0x2a2735, band:0x745d56, rim:0xc8a587, sand:0xb68b59, ash:0xa293a3},
+  {id:'ash',     mode:1, interval:10, span:21, dirt:0x80583e, rock:0x62504f, basalt:0x513744, deep:0x372a36, band:0x94654d, rim:0xe4b67a, sand:0xd29d62, ash:0xb59a9e},
+  {id:'glass',   mode:2, interval:15, span:19, dirt:0x45606a, rock:0x384f5b, basalt:0x303c50, deep:0x24323b, band:0x689291, rim:0x9cd3d1, sand:0xbca47b, ash:0x94aab2},
+  {id:'echo',    mode:3, interval:16, span:24, dirt:0x65536b, rock:0x503e64, basalt:0x443751, deep:0x33293d, band:0x8e789e, rim:0xb9a4d9, sand:0xb18d72, ash:0xa89eae},
+  {id:'root',    mode:4, interval:13, span:21, dirt:0x67503f, rock:0x495a4a, basalt:0x3b483c, deep:0x29342e, band:0x7c9067, rim:0xa9c28d, sand:0xb89964, ash:0x98a78e},
+  {id:'iron',    mode:5, interval:12, span:20, dirt:0x805447, rock:0x605056, basalt:0x4f3d44, deep:0x342c36, band:0x98604d, rim:0xc98b68, sand:0xbd8a55, ash:0xa99192},
+  {id:'frost',   mode:2, interval:18, span:16, dirt:0x576b7c, rock:0x425992, basalt:0x34445d, deep:0x283447, band:0x668cb1, rim:0xc4e1ee, sand:0xb7a987, ash:0xacb7c4},
+  {id:'brine',   mode:1, interval:11, span:15, dirt:0x576351, rock:0x415b56, basalt:0x344845, deep:0x2a3b38, band:0x7b9a7a, rim:0xb8c7a0, sand:0xc1ad76, ash:0x99aaa4},
+  {id:'shaft',   mode:3, interval:14, span:17, dirt:0x784b46, rock:0x52353e, basalt:0x432d3d, deep:0x302635, band:0x8b5656, rim:0xd58b73, sand:0xc69465, ash:0x9c808c},
+  {id:'archive', mode:5, interval:15, span:18, dirt:0x65566b, rock:0x53506b, basalt:0x40384f, deep:0x302a3e, band:0x876c9d, rim:0xc3aacd, sand:0xb3a183, ash:0xb2a5bc},
+  {id:'council', mode:5, interval:17, span:26, dirt:0x816a50, rock:0x65574c, basalt:0x4a4246, deep:0x352e36, band:0x9d855d, rim:0xe1c285, sand:0xcfa46c, ash:0xaea19b},
+  {id:'fringe',  mode:3, interval:19, span:23, dirt:0x594a5c, rock:0x463c55, basalt:0x332b48, deep:0x232033, band:0x706080, rim:0xad90ba, sand:0xae8b74, ash:0xa395a9},
+]);
+
+const M=MAT, VARIANTS=8, TONES=16, MAT_COUNT=18;
+const B=VARIANTS*TONES, SECTOR_SIZE=MAT_COUNT*B;
+const IS_SOLID=new Uint8Array([0,1,1,1,1,0,0,0,0,1,1,1,1,1,1,1,1,1]);
+const FACE=16, SEAM=32, FRACTURE=64, PORE=128, GLINT=256, CORE=512, TICK=1024;
+const NATIVE_LE=new Uint8Array(new Uint32Array([0x12345678]).buffer)[0]===0x78;
+
+const clamp8=n=>Math.max(0,Math.min(255,n|0));
+const rgb=h=>[(h>>>16)&255,(h>>>8)&255,h&255];
+const lerp=(a,b,u)=>a+(b-a)*u;
+const blend=(h1,h2,u)=>{
+  const a=rgb(h1),b=rgb(h2);
+  return (clamp8(lerp(a[0],b[0],u))<<16)|(clamp8(lerp(a[1],b[1],u))<<8)|clamp8(lerp(a[2],b[2],u));
+};
+const packed=(r,g,b,a)=>NATIVE_LE?((a<<24)|(b<<16)|(g<<8)|r)>>>0:((r<<24)|(g<<16)|(b<<8)|a)>>>0;
+const fixed=[
+  null,null,null,null,null,
+  [0x21617b,0x2c8090,0x316c91,0x154761,0x5caeb8,0x8cdec6,0xb9f1d9,0x183d5a,214],
+  [0xbd3b36,0xde4d36,0xf0773e,0x99303b,0xfeb052,0xffb75d,0xffe193,0xcf4735,250],
+  [0xe6572f,0xf87837,0xfbab44,0xc7432b,0xffd05d,0xffbe60,0xfff2a1,0xf98a37,224],
+  [0x92b0c1,0xacc5ca,0x98aec8,0x718ca3,0xcce2db,0xc4dddb,0xe2f1ec,0x7fa0bc,106],
+  [0xb8764c,0xca8559,0xde925c,0x85503c,0xffb479,0xf4c091,0xffd29b,0xa46b58,255],
+  [0x92afb9,0xb1c9d1,0x7f9daa,0x5d7b8c,0xe8f5eb,0xdaf1ea,0xfdfff1,0xa2c0c6,255],
+  [0xb44f54,0xca5150,0xee7256,0x73394b,0xffab6c,0xe78068,0xffcb7d,0xaa474d,255],
+  [0xc9d8a4,0xe4db9c,0x9cc7ae,0x688d80,0xffeea7,0xd9ead1,0xfffadb,0xa9c2ad,255],
+];
+const palette=new Uint32Array(TERRAIN_BIOMES.length*SECTOR_SIZE);
+
+function swatches(t,m){
+  if(fixed[m])return fixed[m];
+  let base,face,band,deep,glint,rim,mark,alt;
+  switch(m){
+    case M.DIRT:
+      base=t.dirt;face=blend(base,t.band,.28);band=blend(base,t.band,.55);deep=blend(base,t.deep,.43);
+      glint=blend(base,t.rim,.43);rim=blend(base,t.rim,.48);mark=blend(base,t.sand,.69);alt=blend(base,t.rock,.39);break;
+    case M.ROCK:
+      base=t.rock;face=blend(base,t.band,.19);band=blend(base,t.band,.44);deep=blend(base,t.deep,.52);
+      glint=blend(base,t.rim,.36);rim=blend(base,t.rim,.33);mark=blend(base,t.band,.64);alt=blend(base,t.basalt,.51);break;
+    case M.BASALT:
+      base=t.basalt;face=blend(base,t.rock,.43);band=blend(base,t.band,.34);deep=blend(base,t.deep,.59);
+      glint=blend(base,t.rim,.29);rim=blend(base,t.rim,.34);mark=blend(base,t.band,.49);alt=blend(base,t.deep,.44);break;
+    case M.BEDROCK:
+      base=blend(t.deep,0x252c3a,.55);face=blend(base,t.rock,.35);band=blend(base,0x69798f,.28);
+      deep=blend(base,0x0c1421,.36);glint=blend(base,0xa5adb9,.37);rim=blend(base,0x98a4ba,.41);
+      mark=blend(base,0x8f8f96,.47);alt=blend(base,0x29293a,.56);break;
+    case M.SAND:
+      base=t.sand;face=blend(base,0xd0a66d,.29);band=blend(base,t.rim,.33);deep=blend(base,t.dirt,.32);
+      glint=blend(base,0xffdf9e,.52);rim=blend(base,0xf2cf86,.49);mark=blend(base,0xf6d6a6,.52);alt=blend(base,t.dirt,.19);break;
+    case M.ASH:
+      base=t.ash;face=blend(base,t.rim,.24);band=blend(base,0xddcfd2,.31);deep=blend(base,t.rock,.39);
+      glint=blend(base,0xe6e2e0,.42);rim=blend(base,0xe1dde3,.55);mark=blend(base,t.rim,.43);alt=blend(base,t.ash,.11);break;
+    case M.COAL:
+      base=blend(t.deep,0x17171d,.39);face=blend(base,0x515261,.24);band=blend(base,t.rock,.41);
+      deep=blend(base,0x0a0a11,.46);glint=blend(base,0x8c929a,.29);rim=blend(base,t.rim,.24);
+      mark=blend(base,0x9a9197,.26);alt=blend(base,t.rock,.16);break;
+    case M.OBSIDIAN:
+      base=blend(t.deep,0x5d3f74,.62);face=blend(base,0x8c67a0,.33);band=blend(base,0xa584b7,.4);
+      deep=blend(base,0x251b35,.43);glint=blend(base,0xb79bce,.53);rim=blend(base,0xbca4d2,.42);
+      mark=blend(base,0xe3c5e9,.48);alt=blend(base,0x67466f,.27);break;
+    case M.TIMBER:
+      base=blend(t.dirt,0x9e6948,.78);face=0xad7a56;band=0xbd9364;deep=0x624537;
+      glint=0xdaa679;rim=0xcf985f;mark=0x93938a;alt=0x845439;break;
+    default:return [0,0,0,0,0,0,0,0,0];
+  }
+  return [base,face,band,deep,glint,rim,mark,alt,255];
+}
+
+for(const [index,theme] of TERRAIN_BIOMES.entries()){
+  for(let m=1;m<MAT_COUNT;m++){
+    const colors=swatches(theme,m);
+    for(let v=0;v<VARIANTS;v++){
+      const [r,g,b]=rgb(colors[v]), alpha=colors[8];
+      for(let n=0;n<TONES;n++){
+        const delta=(n-7)*3;
+        let a=alpha;
+        if(m===M.STEAM)a=Math.round(alpha*.76+n*5+(v===4?18:0));
+        else if(m===M.FIRE)a=alpha+(v===5?-36:v===6?15:-9);
+        else if(m===M.WATER)a=alpha+(v===5?32:v===3?-19:5);
+        palette[index*SECTOR_SIZE+m*B+v*TONES+n]=packed(
+          clamp8(r+delta),clamp8(g+delta*.94),clamp8(b+delta*.86),clamp8(a));
+      }
+    }
+  }
+}
+
+function mix(n){
+  n=Math.imul(n^(n>>>16),0x7feb352d);
+  n=Math.imul(n^(n>>>15),0x846ca68b);
+  return (n^(n>>>16))>>>0;
+}
+const rand=(seed,x,y)=>mix(seed^Math.imul(x+812,0x9e3779b9)^Math.imul(y+2521,0x846ca68b));
+const mod=(a,b)=>((a%b)+b)%b;
+
+/**
+ * Independent absolute-coordinate print blocks: tilted bedding, split faces,
+ * low-frequency erosion, grains and a few directional incisions. This is built
+ * once per visible chunk and never reads or writes a physical cell.
+ */
+function createTerrainField(x0,y0,size,sector,seed=0){
+  const out=new Uint16Array(size*size),t=TERRAIN_BIOMES[sector]||TERRAIN_BIOMES[0];
+  const xx=new Int16Array(size), yy=new Int16Array(size);
+  const phase=(seed&255)*0.025;
+  for(let i=0;i<size;i++){
+    const x=x0+i,y=y0+i;
+    xx[i]=Math.round(3*Math.sin(x*.085+phase)+2*Math.sin(x*.031-phase)+Math.sin(x*.27)*1.4);
+    yy[i]=Math.round(3*Math.sin(y*.078+phase)+1.5*Math.sin(y*.21-phase));
+  }
+  for(let dy=0;dy<size;dy++){
+    const y=y0+dy;
+    for(let dx=0;dx<size;dx++){
+      const x=x0+dx, i=dy*size+dx;
+      const h=rand(seed,x,y), large=rand(seed^73510,x>>4,y>>3);
+      const wave=xx[dx], tilt=yy[dy];
+      let tone=6+((large>>>14)&3)-1+((h>>>23)&3)-1, bits=0;
+      const bed=y+wave+(t.mode===2?x>>4:t.mode===3?x>>3:0);
+      const row=mod(bed,t.interval), lamina=Math.floor(bed/t.interval);
+      const lead=mod(x+tilt+(lamina&3)*6+Math.floor(y*.18),t.span);
+      if(t.mode===0||t.mode===1){
+        if(row>t.interval*.53)bits|=FACE;
+        if(row===1 && ((large>>>8)&7)>2)bits|=SEAM;
+        if(t.mode===1&&row===4&&(h&31)<10)bits|=TICK;
+        if(lead===0&&row>3&&row<t.interval-2&&((large>>>9)&3)===0)bits|=FRACTURE;
+      }else if(t.mode===2||t.mode===3){
+        const fac=mod(x+(t.mode===2?(y<<1):y)+tilt+wave,t.span+3);
+        if(fac<Math.floor(t.span*.51))bits|=FACE;
+        if((fac===0||row===2)&&((large>>>7)&7)>2)bits|=SEAM;
+        if(fac===1&&row>4&&row<t.interval-2)bits|=FRACTURE;
+      }else if(t.mode===4){
+        const root=mod(x+Math.round(2*wave)+5*tilt+Math.floor(y*.27),t.span);
+        if(row>4&&row<9)bits|=FACE;
+        if(root===2&&((large>>>4)&3)!==0)bits|=SEAM;
+        if(root===3||(root===11&&row===3))bits|=FRACTURE;
+        if(root===0&&(row<3||row>8))bits|=TICK;
+      }else{
+        if(row<t.interval*.51)bits|=FACE;
+        if(row===1)bits|=SEAM;
+        if(lead===0&&row!==0)bits|=FRACTURE;
+        if(lead===1&&row===3)bits|=TICK;
+      }
+      if((h&31)<3)bits|=PORE;
+      if((h&127)===7 || ((x+2*y+wave)%17===2&&(h&15)<5))bits|=GLINT;
+      if(mod(2*x+3*y+((large>>>10)&7),13)<3)bits|=CORE;
+      if(mod(x+2*y,19)===8&&((large>>>11)&3)!==0) bits|=TICK;
+      if((bits&SEAM)&&((h>>>3)&7)<3)tone++;
+      out[i]=bits|Math.max(0,Math.min(15,tone));
+    }
+  }
+  return out;
+}
+
+function paint(m, flags, above, below, left, right, p){
+  let n=flags&15,v=0;
+  const face=!!(flags&FACE), seam=!!(flags&SEAM), joint=!!(flags&FRACTURE), pore=!!(flags&PORE);
+  const star=!!(flags&GLINT), core=!!(flags&CORE), tick=!!(flags&TICK);
+  if(m===M.WATER){
+    v=above!==m?(core?6:5):below!==m&&IS_SOLID[below]?7:face?1:0;
+    if(v===0&&star)v=2;
+  }else if(m===M.LAVA){
+    v=above!==m?(core?6:5):joint?3:core?2:face?1:0;
+    if(tick&&above===m)v=4;
+  }else if(m===M.FIRE){
+    v=IS_SOLID[below]||below===M.LAVA?(core?6:2):above===M.AIR&&!face?3:tick?4:face?5:1;
+  }else if(m===M.STEAM){
+    v=core?4:face?1:pore?3:0;if(!core&&above!==m)n-=2;
+  }else if(m===M.COPPER){
+    v=core?2:pore?3:face?1:0;
+    if(star||core&&tick)v=6;
+    if(above!==m&&(IS_SOLID[above]||above===M.AIR))n+=1;
+  }else if(m===M.SILVER){
+    v=joint?3:seam||tick?6:core?4:face?1:0;
+    if(star)v=6;
+    if(left===m&&above!==m)n++;
+  }else if(m===M.EMBER){
+    v=joint||pore?3:core?(tick||seam?6:4):face?1:0;
+    if(star)v=6;
+  }else if(m===M.RELIC){
+    v=star||core?6:tick?4:face?1:0;n+=2;
+  }else if(m===M.SAND||m===M.ASH){
+    v=pore?3:star?4:seam||tick?2:face?1:0;
+    if(!IS_SOLID[above]){v=core?4:5;n+=1;}
+  }else if(m===M.TIMBER){
+    v=tick&&seam?6:joint?3:seam?2:face?1:0;
+    if(!IS_SOLID[above]){v=5;n++;}
+    if(!IS_SOLID[below]&&IS_SOLID[above])n-=2;
+  }else if(m===M.OBSIDIAN){
+    v=joint?3:seam||core&&tick?4:face?1:0;
+    if(star)v=6;
+    if(!IS_SOLID[above]){v=5;n++;}
+  }else if(m===M.BEDROCK){
+    v=joint?3:seam?2:tick&&face?6:face?1:0;
+    if(!IS_SOLID[above]||!IS_SOLID[left]){v=5;n-=2;}
+  }else if(m===M.COAL){
+    v=pore||joint?3:star?4:face?1:seam?2:0;
+    if(!IS_SOLID[above]){v=5;n-=1;}
+  }else{
+    v=joint?3:seam?2:star?4:pore?7:face?1:0;
+    if(!IS_SOLID[above]){
+      v=above===M.LAVA?6:core&&above===M.AIR?5:2;
+      n+=above===M.WATER?0:2;
+    }else if(!IS_SOLID[below]){n-=3;if(!star)v=3;}
+    else if(!IS_SOLID[left])n+=2;
+    else if(!IS_SOLID[right])n-=2;
+    else if(above!==m&&above===M.DIRT&&m===M.ROCK)n+=1;
+  }
+  return palette[p+m*B+v*TONES+Math.max(0,Math.min(15,n))];
+}
+
+/** One premultiplier-friendly RGBA image; arrays never escape the render cache. */
+function paintTerrainChunk(target,cell,field,size,sector,borders=null,rect=null){
+  const result=new Uint32Array(target.buffer,target.byteOffset,size*size);
+  const p=(TERRAIN_BIOMES[sector]?sector:0)*SECTOR_SIZE;
+  const {top,bottom,left,right}=borders||{};
+  const x0=rect?.x0??0,y0=rect?.y0??0,x1=rect?.x1??size,y1=rect?.y1??size;
+  for(let y=y0;y<y1;y++){
+    const row=y*size;
+    for(let x=x0;x<x1;x++){
+      const i=row+x,m=cell[i];
+      if(m===0){result[i]=0;continue;}
+      const a=y>0?cell[i-size]:top?.[x]??m;
+      const b=y<size-1?cell[i+size]:bottom?.[x]??m;
+      const l=x>0?cell[i-1]:left?.[y]??m;
+      const r=x<size-1?cell[i+1]:right?.[y]??m;
+      result[i]=paint(m,field[i],a,b,l,r,p);
+    }
+  }
+  return result;
+}
+
+function terrainPixelCSS(word){
+  if(NATIVE_LE)return 'rgba('+(word&255)+','+((word>>>8)&255)+','+((word>>>16)&255)+','+(word>>>24)/255+')';
+  return 'rgba('+(word>>>24)+','+((word>>>16)&255)+','+((word>>>8)&255)+','+(word&255)/255+')';
+}
+
+return { TERRAIN_BIOMES, createTerrainField, paintTerrainChunk, terrainPixelCSS };
+})();
 modules["world"] = (() => {
 const { World: LegacyWorld, MAT, TILE, HARDNESS, MATERIAL_NAME } = modules["world-legacy"];
 const { PLANET_WIDTH, PLANET_HEIGHT, PLANET_SURFACE, CHUNK_SIZE, HOME_ID, HOME_WIDTH, HOME_HEIGHT, planetMix, planetChunkKey, sectorIndexAt, planPlanet, generatePlanetChunk } = modules["planet-layout"];
 
+const { createTerrainField, paintTerrainChunk, terrainPixelCSS } = modules["terrain-art"];
+
 
 const PLANET_SIZE = Object.freeze({width: PLANET_WIDTH, height: PLANET_HEIGHT, surfaceY: PLANET_SURFACE});
 
-const C = CHUNK_SIZE, NC = C*C;
+const C = CHUNK_SIZE, NC = C*C, HOME_ART_CACHE = 48;
 const M = MAT;
 const SOLID = new Uint8Array([0,1,1,1,1,0,0,0,0,1,1,1,1,1,1,1,1,1]);
 const MOBILE = new Uint8Array([0,0,0,0,1,1,1,1,1,0,0,0,0,0,0,0,0,1]);
 const LIFE = { [M.FIRE]:29, [M.STEAM]:109 };
 const RES = { [M.COPPER]:'copper',[M.SILVER]:'silver',[M.EMBER]:'ember',[M.RELIC]:'relic' };
 const MAX_EDITS = 131072, MAX_SIM_W = 704, MAX_SIM_H = 448;
-const COLORS = [
-  [0,0,0,0],[94,68,62,255],[57,52,64,255],[28,25,34,255],[181,134,92,255],
-  [40,125,148,226],[227,74,50,255],[255,153,69,227],[177,203,217,110],
-  [209,122,79,255],[178,206,222,255],[242,91,74,255],[238,232,162,255],
-  [77,53,91,255],[143,96,65,255],[47,44,53,255],[57,43,62,255],[140,117,135,255],
-];
-const TINT = [
-  [5,-2,-1],[25,13,4],[-9,5,13],[7,3,20],[-5,12,-1],[25,4,-4],
-  [-8,8,21],[1,15,5],[20,-3,4],[9,5,17],[19,14,-1],[2,-2,9],
-];
-const tintable = new Set([M.DIRT,M.ROCK,M.BEDROCK,M.SAND,M.BASALT,M.ASH,M.OBSIDIAN,M.COAL,M.TIMBER]);
-const PAINT = TINT.map(tone=>COLORS.map(([r,g,b,a],m)=>Array.from({length:8},(_,s)=>{
-  const d = (s-2)*5, t = tintable.has(m)?tone:[0,0,0];
-  return [Math.max(0,Math.min(255,r+d+t[0])),Math.max(0,Math.min(255,g+d+t[1])),
-    Math.max(0,Math.min(255,b+d+t[2])),a];
-})));
-const CSS = PAINT.map(p=>p.map(m=>m.map(([r,g,b,a])=>'rgba('+r+','+g+','+b+','+a/255+')')));
 const finite=(a,b)=>Number.isFinite(a)?a:b;
 const clamp=(a,min,max)=>Math.max(min,Math.min(max,a));
 function seedOf(seed) {
@@ -1011,6 +1251,17 @@ class World{
     this._generated=0;this._evicted=0;this._pin=0;this._hot=null;this._tick=0;
     this._droppedEdits=0;this._sensorStable=new Map();
     this._legacy=new LegacyWorld(this.seed,{level:this.level});
+    this._homeArt=new Map();
+    // The old simulation owns all cells and continues to use its exact rules.
+    // Listen only to material transitions so a single edited home pixel doesn't
+    // trigger a repaint of every 64-tile chunk touched by an old 48-tile grid.
+    const home=this._legacy;
+    const replace=home._replace.bind(home);
+    home._replace=(i,m,age)=>{
+      const before=home._cells[i];
+      replace(i,m,age);
+      if(before!==m&&this._homeArt.size)this._noteHomeArt(i,m);
+    };
     const {atlas,layoutByChunk}=planPlanet(this._seed,this.level,this._legacy);
     this.atlas=atlas;this.sites=atlas.sites;this.sectors=atlas.sectors;
     this._layout=layoutByChunk;
@@ -1046,6 +1297,7 @@ class World{
       evictedChunks:this._evicted, minedCells:this._mined.size, editLimit:MAX_EDITS,
       droppedEdits:this._droppedEdits,
       scratchCells:this._sim?.width*this._sim?.height||0,
+      homeArtChunks:this._homeArt.size,
     };
   }
   get stats(){return this.debugStats();}
@@ -1103,7 +1355,13 @@ class World{
   _write(q,i,m,age=LIFE[m]||0){
     const before=q.cell[i];
     if(before!==m){
-      q.cell[i]=m;q.dirty=true;q.mobile+=MOBILE[m]-MOBILE[before];q.changed=true;
+      q.cell[i]=m;q.mobile+=MOBILE[m]-MOBILE[before];q.changed=true;
+      const x=i%C,y=Math.floor(i/C);
+      this._artRect(q,x,y,1);
+      if(x===0&&q.cx>0)this._artDirty(q.cx-1,q.cy,C-1,y);
+      else if(x===C-1&&q.cx<this.width/C-1)this._artDirty(q.cx+1,q.cy,0,y);
+      if(y===0&&q.cy>0)this._artDirty(q.cx,q.cy-1,x,C-1);
+      else if(y===C-1&&q.cy<this.height/C-1)this._artDirty(q.cx,q.cy+1,x,0);
     }
     if(q.life[i]!==age){q.life[i]=age;q.changed=true;}
   }
@@ -1266,59 +1524,128 @@ class World{
     return events;
   }
 
-  _shade(q,i){
-    const m=q.cell[i];
-    const v=q.style[i];
-    if(i<C)return v;
-    const t=q.cell[i-C];
-    if(m===M.WATER&&t!==m)return Math.min(7,v+3);
-    if(m===M.LAVA&&t!==m)return Math.min(7,v+2);
-    if(SOLID[m]&&!SOLID[t])return Math.min(7,v+1);
-    return v;
+  _artRect(q,x,y,pad){
+    q.dirty=true;
+    // Existing image data is retained. Mine edits usually touch only one
+    // narrow strip instead of the entire 4096-pixel bitmap.
+    if(!q.canvas&&!q.fallback)return;
+    const r=q.artBox??(q.artBox={x0:C,y0:C,x1:0,y1:0});
+    r.x0=Math.max(0,Math.min(r.x0,x-pad));r.y0=Math.max(0,Math.min(r.y0,y-pad));
+    r.x1=Math.min(C,Math.max(r.x1,x+pad+1));r.y1=Math.min(C,Math.max(r.y1,y+pad+1));
+  }
+  _artDirty(cx,cy,x,y) {
+    const p=this._chunks.get(planetChunkKey(cx,cy));
+    if(p){p.edgeDirty=true;this._artRect(p,x,y,0);}
+  }
+  _noteHomeArt(i,m){
+    const y=Math.floor(i/HOME_WIDTH),x=i-y*HOME_WIDTH,cx=Math.floor(x/C),cy=Math.floor(y/C);
+    const dx=x-cx*C,dy=y-cy*C;
+    const q=this._homeArt.get(planetChunkKey(cx,cy));
+    if(q){
+      if(!q.copyDirty)q.cell[dy*C+dx]=m;
+      this._artRect(q,dx,dy,1);
+    }
+    if(dx===0&&cx>0)this._dirtyHome(cx-1,cy,C-1,dy);
+    else if(dx===C-1&&x+1<HOME_WIDTH)this._dirtyHome(cx+1,cy,0,dy);
+    if(dy===0&&cy>0)this._dirtyHome(cx,cy-1,dx,C-1);
+    else if(dy===C-1&&y+1<HOME_HEIGHT)this._dirtyHome(cx,cy+1,dx,0);
+  }
+  _dirtyHome(cx,cy,x,y){
+    const q=this._homeArt.get(planetChunkKey(cx,cy));
+    if(q){q.edgeDirty=true;this._artRect(q,x,y,0);}
+  }
+  _homeChunk(cx,cy){
+    const key=planetChunkKey(cx,cy);
+    let q=this._homeArt.get(key);
+    if(q)this._homeArt.delete(key);
+    else q={cx,cy,sector:0,cell:new Uint8Array(NC),copyDirty:true,dirty:true,home:true};
+    this._homeArt.set(key,q);
+    if(this._homeArt.size>HOME_ART_CACHE)this._homeArt.delete(this._homeArt.keys().next().value);
+    return q;
+  }
+  _homeParts(x0,y0,x1,y1){
+    const parts=[],ex=Math.min(x1,HOME_WIDTH),ey=Math.min(y1,HOME_HEIGHT);
+    if(x0>=ex||y0>=ey)return parts;
+    for(let cy=Math.floor(y0/C);cy<=Math.floor((ey-1)/C);cy++){
+      for(let cx=Math.floor(x0/C);cx<=Math.floor((ex-1)/C);cx++){
+        const bx=cx*C,by=cy*C;
+        parts.push({q:this._homeChunk(cx,cy),bx,by,left:Math.max(x0,bx),top:Math.max(y0,by),
+          right:Math.min(ex,bx+C),bottom:Math.min(ey,by+C)});
+      }
+    }
+    return parts;
+  }
+  _painter(q,target,rect=null){
+    const bx=q.cx*C,by=q.cy*C;
+    if(q.copyDirty){
+      const base=this._legacy._cells;
+      for(let row=0;row<C&&by+row<HOME_HEIGHT;row++){
+        const index=(by+row)*HOME_WIDTH+bx;
+        q.cell.set(base.subarray(index,index+C),row*C);
+      }
+      q.copyDirty=false;
+    }
+    if(!q.artField)q.artField=createTerrainField(bx,by,C,q.sector,this._seed);
+    if(!q.artEdges||q.edgeDirty){
+      const e=q.artEdges??(q.artEdges={top:new Uint8Array(C), bottom:new Uint8Array(C),
+        left:new Uint8Array(C), right:new Uint8Array(C)});
+      for(let i=0;i<C;i++)e.top[i]=this.get(bx+i,by-1);
+      for(let i=0;i<C;i++)e.bottom[i]=this.get(bx+i,by+C);
+      for(let i=0;i<C;i++)e.left[i]=this.get(bx-1,by+i);
+      for(let i=0;i<C;i++)e.right[i]=this.get(bx+C,by+i);
+      q.edgeDirty=false;
+    }
+    return paintTerrainChunk(target,q.cell,q.artField,C,q.sector,q.artEdges,rect);
   }
   _renderChunk(q){
     if(!q.canvas){
       const cv=newCanvas(),ctx=cv?.getContext('2d',{alpha:true});
       if(!ctx)return null;
       q.canvas={cv,ctx,pixels:ctx.createImageData(C,C)};
+      q.dirty=true;q.artBox=null;
     }
     if(!q.dirty)return q.canvas.cv;
-    const {cv,ctx,pixels}=q.canvas,codes=PAINT[q.sector],data=pixels.data;
-    for(let i=0;i<NC;i++){
-      const m=q.cell[i],p=i*4;
-      if(m===M.AIR){data[p]=data[p+1]=data[p+2]=data[p+3]=0;continue;}
-      const value=codes[m][this._shade(q,i)];
-      data[p]=value[0];data[p+1]=value[1];data[p+2]=value[2];data[p+3]=value[3];
-    }
-    ctx.putImageData(pixels,0,0);q.dirty=false;return cv;
+    const {cv,ctx,pixels}=q.canvas, r=q.artBox;
+    this._painter(q,pixels.data,r);
+    if(r)ctx.putImageData(pixels,0,0,r.x0,r.y0,r.x1-r.x0,r.y1-r.y0);
+    else ctx.putImageData(pixels,0,0);
+    q.dirty=false;q.artBox=null;q.fallback=null;return cv;
   }
-  draw(ctx,area={}){
+  _directChunk(ctx,p,vx,vy){
+    const {q,bx,by,left,top,right,bottom}=p;
+    if(q.dirty||!q.fallback){
+      const bytes=q.fallbackBytes??new Uint8ClampedArray(NC*4);
+      const r=q.fallback?q.artBox:null;
+      q.fallback=this._painter(q,bytes,r);q.fallbackBytes=bytes;
+      if(!q.canvas){q.dirty=false;q.artBox=null;}
+    }
+    for(let y=top;y<bottom;y++){
+      for(let x=left;x<right;x++){
+        const i=(y-by)*C+x-bx,word=q.fallback[i];
+        if(!word)continue;
+        ctx.fillStyle=terrainPixelCSS(word);ctx.fillRect(x-vx,y-vy,1,1);
+      }
+    }
+  }
+  draw(ctx,area={},_motion={}){
     const vx=Math.floor(finite(area.x,0)),vy=Math.floor(finite(area.y,0));
-    // A malformed atlas-sized render rectangle cannot pin the whole planet.
+    // Neither the raster bounds nor a changed camera can pin the whole planet.
     const W=clamp(finite(area.w,ctx.canvas?.width??320),0,2048);
     const H=clamp(finite(area.h,ctx.canvas?.height??210),0,1200);
     const x0=Math.max(0,vx),y0=Math.max(0,vy),x1=Math.min(this.width,vx+Math.ceil(W)),y1=Math.min(this.height,vy+Math.ceil(H));
     if(x1<=x0||y1<=y0)return;
-    if(x0<HOME_WIDTH&&y0<HOME_HEIGHT)this._legacy.draw(ctx,{x:vx,y:vy,w:W,h:H});
-    if(x1<=HOME_WIDTH&&y1<=HOME_HEIGHT)return;
     const raster=typeof ctx.drawImage==='function'&&(typeof OffscreenCanvas==='function'||typeof document!=='undefined');
     this._pin++;
     try {
-      const parts=this._parts(x0,y0,x1,y1);
+      const parts=this._homeParts(x0,y0,x1,y1);
+      if(x1>HOME_WIDTH||y1>HOME_HEIGHT)parts.push(...this._parts(x0,y0,x1,y1));
       if(!raster)ctx.save?.();
       for(const p of parts){
         const {q,bx,by,left,top,right,bottom}=p;
         const cv=raster?this._renderChunk(q):null;
         if(cv){
           ctx.drawImage(cv,left-bx,top-by,right-left,bottom-top,left-vx,top-vy,right-left,bottom-top);
-        }else if(typeof ctx.fillRect==='function'){
-          const colors=CSS[q.sector];
-          for(let ry=top;ry<bottom;ry++)for(let rx=left;rx<right;rx++){
-            const i=(ry-by)*C+rx-bx,m=q.cell[i];
-            if(m===M.AIR)continue;
-            ctx.fillStyle=colors[m][this._shade(q,i)];ctx.fillRect(rx-vx,ry-vy,1,1);
-          }
-        }
+        }else if(typeof ctx.fillRect==='function')this._directChunk(ctx,p,vx,vy);
       }
       if(!raster)ctx.restore?.();
     }finally{
@@ -1331,7 +1658,7 @@ class World{
 return { PLANET_SIZE, World, LegacyWorld, MAT, TILE, HARDNESS, MATERIAL_NAME };
 })();
 modules["engine"] = (() => {
-const { MAT } = modules["world"];
+const { HARDNESS, MAT } = modules["world"];
 
 const W = 8, H = 12;
 const EPS = 0.001;
@@ -1343,6 +1670,14 @@ const overlap = (a, b) =>
   a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
 const ore = (m) =>
   m === MAT.COPPER || m === MAT.SILVER || m === MAT.EMBER || m === MAT.RELIC;
+const DRILL_POWER_STEPS = [1, 2, 3, 5, 7, 8, 9, 10, 11, 12];
+const ORE_RATE_STEPS = [4.8, 5.2, 5.6, 6.1, 6.8, 7.0, 7.2, 7.4, 7.6, 7.8];
+const spaceForOre = (stats) => Number.isFinite(stats.bagFree) ? Math.max(0, Math.floor(stats.bagFree)) : Infinity;
+function defaultOreRate(power) {
+  let index = 0;
+  for (let i = 1; i < DRILL_POWER_STEPS.length && power >= DRILL_POWER_STEPS[i]; i++) index = i;
+  return ORE_RATE_STEPS[index];
+}
 
 const ENEMIES = {
   crawler: { w: 10, h: 6, hp: 3, speed: 33, hit: 12, color: "#d5a361" },
@@ -1492,12 +1827,18 @@ class Engine {
     Object.assign(p, this._spawnPoint(), {
       vx: 0, vy: 0, facing: 1, drilling: false, inWater: false, inLava: false,
       coyote: 0, jumpBuffer: 0, swimTimer: 0,
+      drillX: 1, drillY: 0, drillMode: "extract",
     });
     p.grounded = this._grounded(p);
     this.drillClock = 0;
     this.drillTarget = null;
     this.drillX = 1;
     this.drillY = 0;
+    this._oreCandidates = [];
+    this._oreContact = null;
+    this._oreTail = null;
+    this._oreProgress = 0;
+    this._setExtraction("idle", "extract");
     this.pulse = null;
     this.particles.length = 0;
     this.shake = 0;
@@ -1711,8 +2052,8 @@ class Engine {
         else if (Math.abs(x) < 0.12) { y = Math.sign(y); x = 0; }
       }
     }
-    this.drillX = x;
-    this.drillY = y;
+    this.drillX = p.drillX = x;
+    this.drillY = p.drillY = y;
     if (input.drill && Math.abs(x) > 0.2) p.facing = Math.sign(x);
   }
 
@@ -1733,8 +2074,10 @@ class Engine {
     p.inWater = fluid.water > 2;
     p.inLava = fluid.lava > 2;
     const swimming = p.inWater || p.inLava;
-    const speed = (swimming ? (p.inLava ? 38 : 52) : p.drilling ? 68 : 86) *
-      clamp(finite(stats.carrySpeed, 1), 0.45, 1);
+    const drySpeed = p.drilling ? 68 : 86;
+    const wetSpeed = p.inLava ? 38 : 52 + (drySpeed - 52) * clamp(finite(stats.waterMobility, 0), 0, 0.70);
+    const speed = (swimming ? wetSpeed : drySpeed) * clamp(finite(stats.loadSpeed, 1), 0.65, 1)
+      * clamp(finite(stats.carrySpeed, 1), 0.45, 1);
     const accel = swimming ? 410 : move ? (p.grounded ? 950 : 575) : (p.grounded ? 1020 : 375);
     p.vx = toward(p.vx, move * speed, accel * dt * (p.hurtFlash > 0.10 ? 0.34 : 1));
     p.coyote = p.grounded ? 0.10 : Math.max(0, p.coyote - dt);
@@ -1816,20 +2159,119 @@ class Engine {
     }
   }
 
-  _drill(stats, events) {
+  _setExtraction(state, mode, target = null, rate = 0, progress = 0, yielded = false) {
+    this.extraction = {
+      active: this.player.drilling, state, mode, progress: clamp(progress, 0, 1), rate, yielded,
+      material: target?.material ?? null,
+      targetX: target ? target.x + 0.5 : null,
+      targetY: target ? target.y + 0.5 : null,
+    };
+  }
+
+  _resetOreContact() {
+    this._oreContact = null;
+    this._oreTail = null;
+    this._oreProgress = 0;
+  }
+
+  _drillShape(stats, mode) {
     const p = this.player, dx = this.drillX, dy = this.drillY;
-    const x = p.x + p.w / 2, y = p.y + p.h / 2;
     const power = clamp(finite(stats.drillPower, 1), 1, 20);
     const width = Math.abs(dy) * p.w + Math.abs(dx) * p.h;
-    const reach = Math.min(17, 11.8 + 0.72 * (power - 1));
+    const reach = Math.min(17, 11.8 + 0.72 * (power - 1)) + clamp(finite(stats.drillReachBonus, 0), 0, 8);
     const thick = Math.min(4.6, 1.85 + 0.44 * (power - 1));
-    let available = Number.isFinite(stats.bagFree) ? Math.max(0, Math.floor(stats.bagFree)) : Infinity;
-    const lanes = Math.ceil(width / 0.85);
-    const mined = new Map();
-    const resources = new Map();
+    return {
+      x: p.x + p.w / 2, y: p.y + p.h / 2, dx, dy, power, width, reach, mode,
+      sweepWidth: width + 2 * clamp(finite(stats.drillBoreBonus, 0), 0, 3) + (mode === "clear" ? 3.5 : 0),
+      thick: mode === "clear" ? thick * 1.42 + 0.3 : thick,
+    };
+  }
+
+  _oreReachable(cell, shape) {
+    if (!cell || this.world.get(cell.x, cell.y) !== cell.material || !(shape.power >= HARDNESS[cell.material])) return false;
+    const { x, y, dx, dy, reach, width } = shape;
+    const rx = cell.x + 0.5 - x, ry = cell.y + 0.5 - y;
+    const forward = rx * dx + ry * dy, side = -rx * dy + ry * dx;
+    if (forward < 1.2 || forward > reach + 0.8 || Math.abs(side) > width / 2 + 0.43) return false;
+    // The focused cutter has to continue touching a visible cell in its lane.
+    // Credit cannot be earned in air or behind a new rock edge after turning.
+    for (let d = 2; d < forward; d += 0.66) {
+      const wx = Math.floor(x + dx * d - dy * side);
+      const wy = Math.floor(y + dy * d + dx * side);
+      if (wx === cell.x && wy === cell.y) return true;
+      if (this.world.isSolid(wx, wy)) return false;
+    }
+    return true;
+  }
+
+  _advanceOre(dt, stats, shape, events) {
+    const { mode, power } = shape;
+    const rate = clamp(finite(stats.oreUnitsPerSecond, defaultOreRate(power)), 1.5, 8);
+    const available = spaceForOre(stats);
+    const first = this.drillTarget;
+    if (mode === "clear" || available <= 0) {
+      this._resetOreContact();
+      const state = first?.reason === "hard" ? "hard" : mode === "clear" ? "clearing"
+        : first?.reason === "bag" || this._oreCandidates.length ? "full" : first ? "clearing" : "idle";
+      this._setExtraction(state, mode, first, rate);
+      return;
+    }
+    const previous = this._oreContact;
+    const target = this._oreReachable(previous, shape) ? previous
+      : this._oreCandidates.find((cell) => this._oreReachable(cell, shape));
+    if (!target) {
+      this._resetOreContact();
+      this._setExtraction(first?.reason === "hard" ? "hard" : first ? "clearing" : "idle", mode, first, rate);
+      return;
+    }
+    if (previous !== target) {
+      // Only the fractional remainder follows into a neighboring cell of the
+      // same vein; changing aim or leaving the seam forfeits unfinished work.
+      const tail = this._oreTail;
+      const adjacent = !previous && tail && tail.material === target.material
+        && Math.abs(tail.x - target.x) + Math.abs(tail.y - target.y) <= 3;
+      if (!adjacent && !(previous && previous.x === target.x && previous.y === target.y)) this._oreProgress = 0;
+      this._oreTail = null;
+      this._oreContact = target;
+    }
+    this._oreProgress += dt * rate;
+    if (this._oreProgress < 1 - 1e-8) {
+      const state = this._oreProgress < 0.34 ? "sampling" : "cutting";
+      this._setExtraction(state, mode, target, rate, this._oreProgress);
+      if (state === "cutting" && this.tick % 7 === 0) {
+        this._burst(target.x + 0.5, target.y + 0.5, CHIP_COLORS.get(target.material) || "#ebc093", 1, 20, 6);
+      }
+      return;
+    }
+    // The only ore removal path. A stroke on ordinary rock or a combat hit
+    // cannot consume this cell or mint a second resource in the same frame.
+    const resource = this.world.mine(target.x, target.y, power);
+    this._oreContact = null;
+    if (!resource?.resource) {
+      this._resetOreContact();
+      this._setExtraction("hard", mode, target, rate);
+      return;
+    }
+    this._oreProgress = Math.max(0, this._oreProgress - 1);
+    this._oreTail = target;
+    const id = resource.resource;
+    const token = String(this.world.seed ?? "").slice(0, 64) + ":" + target.x + ":" + target.y;
+    events.push({ type: "resource", id, kind: id, count: 1, token, zone: this._zone(target.x, target.y) });
+    this._burst(target.x + 0.5, target.y + 0.5, CHIP_COLORS.get(resource.material) || "#ebc093", 5, 46, 14);
+    this.shake = Math.max(this.shake, 0.55);
+    this._setExtraction(available === 1 ? "full" : "cutting", mode, target, rate, 1, true);
+  }
+
+  _drill(stats, events, shape) {
+    const { x, y, dx, dy, power, width, sweepWidth, reach, thick, mode } = shape;
+    const available = spaceForOre(stats);
+    const lanes = Math.ceil(sweepWidth / 0.85);
+    const mined = new Set(), sample = new Map();
     let first = null, firstScore = Infinity, chips = 0;
+    // A broad horizontal bore adds headroom instead of removing the floor.
+    const offset = dy === 0 ? -Math.sign(dx) * (sweepWidth - width) / 2 : 0;
     for (let lane = 0; lane < lanes; lane++) {
-      const side = ((lane + 0.5) / lanes - 0.5) * width;
+      const side = ((lane + 0.5) / lanes - 0.5) * sweepWidth + offset;
       let prevKey = null, front = Infinity;
       for (let d = 2; d <= reach && d <= front + thick; d += 0.58) {
         const wx = Math.floor(x + dx * d - dy * side);
@@ -1843,36 +2285,42 @@ class Engine {
         }
         if (!this.world.isSolid(wx, wy)) continue;
         const material = this.world.get(wx, wy);
-        const bagBlocked = available === 0 && ore(material);
-        const result = bagBlocked ? null : this.world.mine(wx, wy, power);
         const score = d + Math.abs(side) * 1.3;
+        if (ore(material)) {
+          const reason = mode === "clear" ? "preserved" : available === 0 ? "bag"
+            : power < HARDNESS[material] ? "hard" : null;
+          const cell = { x: wx, y: wy, material, reason, blocked: Boolean(reason), score };
+          if (!reason && Math.abs(side) <= width / 2 + 0.43 && (!sample.has(key) || sample.get(key).score > score)) {
+            sample.set(key, cell);
+          }
+          if (score < firstScore) {
+            first = cell; firstScore = score;
+          }
+          break;
+        }
+        const result = this.world.mine(wx, wy, power);
         if (score < firstScore) {
           firstScore = score;
-          first = { x: wx, y: wy, material, blocked: !result, reason: bagBlocked ? "bag" : result ? null : "hard" };
+          first = { x: wx, y: wy, material, blocked: !result, reason: result ? null : "hard" };
         }
         if (!result) break;
         front = Math.min(front, d);
-        mined.set(key, true);
-        if (result.resource) {
-          available--;
-          const ready = resources.get(result.resource);
-          if (ready) ready.count++;
-          else resources.set(result.resource, { count: 1, token: String(this.world.seed ?? "").slice(0, 64) + ":" + wx + ":" + wy });
-        }
-        if (chips < 12 && (this._rand() < 0.22 || result.resource)) {
+        mined.add(key);
+        if (chips < 12 && this._rand() < 0.22) {
           this._burst(wx + 0.5, wy + 0.5, CHIP_COLORS.get(result.material) || "#b7a6a4", 2, 44, 11);
           chips += 2;
         }
       }
     }
-    const zone = this._zone(x, y);
-    for (const [id, resource] of resources) events.push({ type: "resource", id, kind: id, zone, ...resource });
+    this._oreCandidates = [...sample.values()].sort((a, b) => a.score - b.score);
     this.drillTarget = first;
-    if (first && first.blocked) {
-      const tint = first.reason === "bag" ? "#ffe3a0" : "#ffd18b";
-      this._burst(first.x + 0.5, first.y + 0.5, tint, 3, 50, 10);
+    if (first?.blocked && first.reason === "hard") {
+      this._burst(first.x + 0.5, first.y + 0.5, "#ffd18b", 3, 50, 10);
+    } else if (first?.reason === "bag" && this.tick % 3 === 0) {
+      this._burst(first.x + 0.5, first.y + 0.5, "#ffe3a0", 1, 27, 6);
     }
-    if (mined.size > 0) this.shake = Math.max(this.shake, 0.42);
+    if (mined.size) this.shake = Math.max(this.shake, mode === "clear" ? 0.66 : 0.42);
+    // Combat keeps the same cadence, hitbox and power regardless of ore phase.
     for (const e of this.enemies) {
       if (e.dead) continue;
       const ex = e.x + e.w / 2, ey = e.y + e.h / 2;
@@ -1887,11 +2335,13 @@ class Engine {
   }
 
   _firePulse(stats, events) {
-    const level = clamp(finite(stats.pulseLevel, 0), 0, 3);
+    const level = clamp(finite(stats.pulseLevel, 0), 0, 8);
     if (level <= 0 || this.pulseRemaining > EPS) return;
     const p = this.player;
     const x = p.x + p.w / 2, y = p.y + p.h / 2;
-    const radius = 27 + level * 10;
+    const radius = clamp(finite(stats.pulseRadius, 27 + Math.min(level, 3) * 10), 6, 135);
+    const damage = clamp(finite(stats.pulseDamage, 2 + Math.min(level, 3)), 1, 24);
+    const stun = clamp(finite(stats.pulseStun, 0.28 + Math.min(level, 3) * 0.12), 0, 1.6);
     this.pulseDuration = Math.max(0.2, finite(stats.pulseCooldown, 12));
     this.pulseRemaining = this.pulseDuration;
     this.pulse = { x, y, radius, age: 0 };
@@ -1904,7 +2354,7 @@ class Engine {
       const dist = Math.hypot(ex - x, ey - y);
       if (dist > radius + e.w / 4 || !this._lineClear(x, y, ex, ey)) continue;
       events.push(this._enemyEvent("pulse_hit", e));
-      this._strike(e, 2 + level, Math.sign(ex - x) * (72 + level * 9), 0.28 + level * 0.12, events);
+      this._strike(e, damage, Math.sign(ex - x) * (72 + Math.min(level, 4) * 9), stun, events);
       e.state = "recover"; e.timer = 0.55; e.windup = 0;
     }
   }
@@ -1925,6 +2375,8 @@ class Engine {
     if (p.hp === 0) {
       p.dead = true;
       p.drilling = false;
+      this._resetOreContact();
+      this._setExtraction("idle", p.drillMode);
       this._burst(p.x + p.w / 2, p.y + p.h / 2, "#ffc89f", 18, 66, 16);
       events.push({ type: "death" });
     }
@@ -2034,11 +2486,24 @@ class Engine {
     const move = clamp(finite(input.move, 0), -1, 1);
     if (move) p.facing = Math.sign(move);
     p.drilling = Boolean(input.drill);
+    const oldMode = p.drillMode;
+    p.drillMode = input.drillClear ? "clear" : "extract";
     this._aim(input);
-    if (p.drilling && this.drillClock <= EPS) {
-      this._drill(stats, events);
-      this.drillClock = Math.max(0.050, 0.082 - (finite(stats.drillPower, 1) - 1) * 0.005);
-    } else if (!p.drilling) this.drillTarget = null;
+    if (oldMode !== p.drillMode || !p.drilling) {
+      this._resetOreContact();
+      this._oreCandidates = [];
+      this.drillTarget = null;
+    }
+    if (p.drilling) {
+      const shape = this._drillShape(stats, p.drillMode);
+      if (this.drillClock <= EPS) {
+        this._drill(stats, events, shape);
+        this.drillClock = Math.max(0.050, 0.082 - (shape.power - 1) * 0.005);
+      }
+      this._advanceOre(dt, stats, shape, events);
+    } else {
+      this._setExtraction("idle", p.drillMode);
+    }
     if (input.pulsePressed) this._firePulse(stats, events);
     const fluid = this._liquids(p);
     this._stepPlayer(dt, input, move, fluid, stats);
@@ -2051,8 +2516,9 @@ class Engine {
       }
     }
     const after = this._liquids(p);
-    if (after.lava) this._hurt(28, -Math.sign(p.vx) * 55, events);
-    else if (after.fire) this._hurt(14, -Math.sign(p.vx) * 36, events);
+    const heat = 1 - clamp(finite(stats.heatResistance, 0), 0, 0.80);
+    if (after.lava) this._hurt(Math.max(1, Math.round(28 * heat)), -Math.sign(p.vx) * 55, events);
+    else if (after.fire) this._hurt(Math.max(1, Math.round(14 * heat)), -Math.sign(p.vx) * 36, events);
     else if (after.steam >= 5) this._hurt(8, -Math.sign(p.vx) * 23, events);
     if (!p.dead) this._stepEnemies(dt, events);
     return events;
@@ -2114,7 +2580,7 @@ class Engine {
       ctx.globalAlpha = !reducedMotion && p.hurtFlash > 0 && ((this.tick >> 1) & 1) ? 0.46 : 1;
       sprite(p);
       ctx.globalAlpha = 1;
-      if (p.drilling) {
+      if (p.drilling && typeof drawSprite !== "function") {
         const cx = p.x + p.w / 2 - x, cy = p.y + p.h / 2 - y;
         const nose = 4 + Math.abs(this.drillY) * 1.45;
         const toolLength = 4.0 + ((this.tick >> 1) & 1);
@@ -2493,6 +2959,157 @@ function referenceSolution(id) {
 }
 
 return { rotateMask, panelForObjective, INVESTIGATION_IDS, beginInvestigation, inspectInvestigation, hintInvestigation, validateInvestigation, referenceSolution };
+})();
+modules["economy-data"] = (() => {
+// Price and gear tables. Indices are the permanent save-file steps (not UI levels).
+// Keep the first five drill/bag steps and first old steps of other gear compatible.
+
+const RESOURCES = [
+  { id: 'copper', label: 'Медь', price: 10 },
+  { id: 'silver', label: 'Серебро', price: 24 },
+  { id: 'ember', label: 'Жар-руда', price: 42 },
+  { id: 'relic', label: 'Реликт', price: 85 },
+];
+
+const num = value => value.toLocaleString('ru-RU', { maximumFractionDigits: 2 });
+const percent = value => num(Math.round(value * 100)) + '%';
+const change = (name, from, to, formatter = num) => name + ': ' + formatter(from) +
+  (from !== to ? ' → ' + formatter(to) : '') + '.';
+
+function gear(id, label, category, base, columns, rows, describe) {
+  const stages = rows.map(([name, cost, ...values]) => Object.freeze({
+    name, cost, ...Object.fromEntries(columns.map((key, index) => [key, values[index]])),
+  }));
+  return Object.freeze({
+    id, label, category, base, stages: Object.freeze(stages),
+    costs: Object.freeze(stages.slice(1).map(stage => stage.cost)),
+    describe(step) { return describe(stages[step], stages[step + 1] || stages[step], step); },
+  });
+}
+
+const UPGRADES = Object.freeze([
+  gear('drill', 'Бур', 'excavation', 1,
+    ['power','oreRate','reach','bore'], [
+      ['Клёпаный шнек',          0,  1, 4.8, 0, 0],
+      ['Серебряная насечка',    320,  2, 5.2, 0, 0],
+      ['Жаростойкая головка',  680,  3, 5.6, 0, 0],
+      ['Давильный привод',    1150,  5, 6.1, 0, 0],
+      ['Гранитный привод',    1780,  7, 6.8, 0, 0],
+      ['Длинное жало',        3200,  8, 7.0, 2, 0],
+      ['Двойной шнек',        4800,  9, 7.2, 3, 1],
+      ['Дальняя коронка',     7200, 10, 7.4, 4, 1],
+      ['Широкий рез',         10500, 11, 7.6, 5, 2],
+      ['Тектонический резец',15200, 12, 7.8, 6, 2],
+    ], (from, to, step) => [
+      change('Мощность', from.power, to.power),
+      change('Добыча руды, ед/с', from.oreRate, to.oreRate),
+      step === 0 ? 'Откроет серебро и базальт.' : step === 1 ? 'Откроет жар-руду и реликты.' : '',
+      to.reach ? change('Добавочная дальность, клетки', from.reach, to.reach) : '',
+      to.bore ? change('Глубина реза породы, дополнительные клетки', from.bore, to.bore) : '',
+    ].filter(Boolean).join(' ')),
+  gear('bag', 'Рюкзак', 'equipment', 1,
+    ['capacity','slowAtFull'], [
+      ['Заплечный мешок',          0,  16, 0],
+      ['Боковые карманы',         280, 24, 0],
+      ['Расшитый рюкзак',         580, 36, 0],
+      ['Парные отсеки',           980, 54, 0],
+      ['Шахтёрская рама',        1510, 80, 0],
+      ['Грузовые сёдла',         2680,104, 0.06],
+      ['Промышленный короб',     3900,134, 0.11],
+      ['Разгрузочная рама',      5650,168, 0.07],
+      ['Глубинный контейнер',    8400,210, 0.10],
+      ['Противовесная упряжь',12500,260, 0.08],
+    ], (from, to) => [
+      change('Мест для руды', from.capacity, to.capacity),
+      to.slowAtFull ? change('Замедление при полном грузе', from.slowAtFull, to.slowAtFull, percent) +
+        ' Ощущается только после 60% заполнения.' : '',
+    ].filter(Boolean).join(' ')),
+  gear('armor', 'Защита', 'equipment', 1,
+    ['hp','heat','water'], [
+      ['Рабочая куртка',           0,100, 0,    0],
+      ['Подбитая куртка',         320,125, 0,    0],
+      ['Плечевые щитки',          660,155, 0,    0],
+      ['Теплозащитная подкладка',1080,190, 0.08, 0.04],
+      ['Огнеупорная латка',      1660,215, 0.17, 0.08],
+      ['Отводящие каналы',       2470,235, 0.26, 0.14],
+      ['Водолазные сочленения',  4100,248, 0.32, 0.22],
+      ['Базальтовые чешуйки',    6100,260, 0.40, 0.28],
+      ['Термопанцирь',          8700,270, 0.48, 0.34],
+    ], (from, to) => [
+      change('Запас здоровья', from.hp, to.hp),
+      to.heat ? change('Поглощение урона огня и лавы', from.heat, to.heat, percent) : '',
+      to.water ? change('Компенсация замедления под водой', from.water, to.water, percent) : '',
+    ].filter(Boolean).join(' ')),
+  gear('pulse', 'Импульс', 'devices', 0,
+    ['cooldown','radius','damage','stun'], [
+      ['Пустое гнездо',           0,12,   0,0,0],
+      ['Ударная катушка',        360,12,  37,3,0.40],
+      ['Быстрый накопитель',     700,9,   47,4,0.52],
+      ['Медная волна',          1140,6.5, 57,5,0.64],
+      ['Широкая дуга',          1710,6.3, 68,5,0.84],
+      ['Настроенный конденсатор',2780,5.7,71,6,0.94],
+      ['Резонансный хвост',     4200,5.4, 75,6,1.12],
+      ['Гул пласта',            6400,4.9, 80,7,1.28],
+      ['Кольцо разлома',        9300,4.6, 86,8,1.55],
+    ], (from, to, step) => [
+      step === 0 ? 'Откроет ударную волну по ближайшим врагам.' : '',
+      change('Зарядка, с', from.cooldown, to.cooldown),
+      change('Радиус, клетки', from.radius, to.radius),
+      change('Урон', from.damage, to.damage),
+      change('Оглушение, с', from.stun, to.stun),
+    ].filter(Boolean).join(' ')),
+  gear('recall', 'Маяк подъёма', 'devices', 0,
+    ['delay','loss'], [
+      ['Дежурный маяк',           0,2.8, 0.40],
+      ['Усилитель сигнала',      420,1.4, 0.40],
+      ['Прямая линия',           830,0.7, 0.40],
+      ['Мгновенный вызов',      1380,0.4, 0.40],
+      ['Страховочная петля',    2050,0.4, 0.33],
+      ['Боковые захваты',       3400,0.36,0.29],
+      ['Мягкая вытяжка',        5150,0.32,0.24],
+      ['Складной подвес',       7500,0.30,0.20],
+      ['Спасательная скоба',    10800,0.28,0.16],
+    ], (from, to) => [
+      change('Зарядка подъёма, с', from.delay, to.delay),
+      change('Доля руды, теряемой при гибели', from.loss, to.loss, percent),
+      'При обычном подъёме весь груз остаётся.',
+    ].join(' ')),
+]);
+
+const EQUIPMENT_BY_ID = new Map(UPGRADES.map(group => [group.id, group]));
+const equipment = (id, step) => EQUIPMENT_BY_ID.get(id).stages[step];
+
+function upgradeView(group, step, coins) {
+  const here = group.stages[step], next = group.stages[step + 1];
+  const cost = next?.cost ?? 0, affordable = !!next && coins >= cost;
+  return {
+    id: group.id, label: group.label, category: group.category,
+    level: group.base + step, max: group.base + group.costs.length,
+    currentName: here.name, nextName: next?.name ?? null, cost,
+    canBuy: affordable, affordable, shortfall: Math.max(0, cost - coins),
+    description: group.describe(step),
+  };
+}
+
+function ladenSpeed(bag, held) {
+  const fraction = held / bag.capacity;
+  const burden = Math.max(0, Math.min(1, (fraction - 0.60) / 0.40));
+  return 1 - bag.slowAtFull * burden;
+}
+
+const ASSAY = Object.freeze({ minUnits: 10, minTypes: 2, minEach: 3, cap: 1400 });
+function assayValue(inventory, level, paidLevel) {
+  const base = RESOURCES.reduce((total, item) => total + inventory[item.id] * item.price, 0);
+  const count = RESOURCES.reduce((total, item) => total + inventory[item.id], 0);
+  const qualifiedTypes = RESOURCES.filter(item => inventory[item.id] >= ASSAY.minEach).length;
+  const available = level > 0 && paidLevel < level;
+  const ready = available && count >= ASSAY.minUnits && qualifiedTypes >= ASSAY.minTypes;
+  const bonus = ready ? Math.min(ASSAY.cap,
+    150 + 35 * Math.min(7, Math.floor(Math.log2(level + 1))) + Math.floor(base * 0.14)) : 0;
+  return { available, qualifiedTypes, count, base, bonus };
+}
+
+return { RESOURCES, UPGRADES, equipment, upgradeView, ladenSpeed, ASSAY, assayValue };
 })();
 modules["story-data"] = (() => {
 // Author-owned campaign content. Objectives describe real events consumed by Campaign.
@@ -2878,59 +3495,14 @@ return { BUYOUT_PRICE, STORY, EPILOGUE, LEGACY_EPILOGUE };
 modules["campaign"] = (() => {
 const DATA = modules["story-data"];
 const { panelForObjective, validateInvestigation } = modules["investigation"];
+const { RESOURCES, UPGRADES, ASSAY, equipment, upgradeView, ladenSpeed, assayValue } = modules["economy-data"];
 
 // Economy and story are independent of the renderer and of the generated mine.
 // The caller applies advanceWorld before persisting the combined game state.
 
 const COMPANY_PRICE = Number.isSafeInteger(DATA.BUYOUT_PRICE) && DATA.BUYOUT_PRICE > 0 ? DATA.BUYOUT_PRICE : 18_000;
-const RESOURCES = [
-  { id: 'copper', label: 'Медь', price: 10 },
-  { id: 'silver', label: 'Серебро', price: 24 },
-  { id: 'ember', label: 'Жар-руда', price: 42 },
-  { id: 'relic', label: 'Реликт', price: 85 },
-];
 const RESOURCE_IDS = new Set(RESOURCES.map(({ id }) => id));
-
-const DRILL = [1, 2, 3, 5, 7];
-const BAG = [12, 18, 26, 36, 50];
-const HP = [100, 125, 155, 190];
-const PULSE_COOLDOWN = [12, 12, 9, 6.5];
-const RECALL_DELAY = ['2,8', '1,4', '0,7', '0,4'];
-
-function growth(label, values, step) {
-  return values[step + 1] === undefined
-    ? `${label}: ${values[step]}.`
-    : `${label}: ${values[step]} → ${values[step + 1]}.`;
-}
-
-const UPGRADES = [
-  {
-    id: 'drill', label: 'Бур', base: 1, costs: [110, 255, 430, 680],
-    describe(step) {
-      const unlock = [' Откроет серебро и базальт.', ' Откроет жар-руду и реликты.'][step] ?? '';
-      return growth('Мощность', DRILL, step) + unlock;
-    },
-  },
-  {
-    id: 'bag', label: 'Рюкзак', base: 1, costs: [145, 280, 450, 750],
-    describe: (step) => growth('Мест для руды', BAG, step),
-  },
-  {
-    id: 'pulse', label: 'Импульс', base: 0, costs: [155, 285, 480],
-    describe(step) {
-      if (step === 0) return 'Откроет ударную волну против ближайших врагов. Перезарядка: 12 с.';
-      return growth('Перезарядка, с', PULSE_COOLDOWN, step);
-    },
-  },
-  {
-    id: 'recall', label: 'Маяк подъёма', base: 0, costs: [210, 330, 560],
-    describe: (step) => growth('Зарядка подъёма, с', RECALL_DELAY, step) + ' Груз сохраняется.',
-  },
-  {
-    id: 'armor', label: 'Защита', base: 1, costs: [140, 270, 455],
-    describe: (step) => growth('Запас здоровья', HP, step),
-  },
-];
+const BAG = UPGRADES.find(group => group.id === "bag").stages.map(stage => stage.capacity);
 
 const FLASHBACKS = [
   {
@@ -3035,12 +3607,13 @@ class Campaign {
       inventory[id] = n(s.inventory?.[id], 0, space);
       space -= inventory[id];
     }
+    const endlessLevel = s.ended === true ? n(s.endlessLevel) : 0;
     this.state = {
       inventory, upgrades, coins: n(s.coins), totalEarned: Math.max(n(s.coins), n(s.totalEarned)),
       roomsVisited: n(s.roomsVisited), deepest: n(s.deepest), enemiesDefeated: n(s.enemiesDefeated),
       collected: Object.fromEntries(RESOURCES.map(({ id }) => [id, Math.max(inventory[id], n(s.collected?.[id]))])),
       mineNumber: Math.max(1, n(s.mineNumber, 1)), ended: s.ended === true,
-      endlessLevel: s.ended === true ? n(s.endlessLevel, 0, 999999) : 0,
+      endlessLevel, lastAssayLevel: n(s.lastAssayLevel, 0, endlessLevel),
     };
     this.legacyOwner = this.state.ended && (old || s.legacyOwner === true);
     this.legacyOpen = selected(old ? s.unlockedStory : s.legacyOpen, LEGACY_IDS);
@@ -3076,6 +3649,7 @@ class Campaign {
     if (this.state.ended && !this.legacyOwner && !this._ready()) {
       this.state.ended = false;
       this.state.endlessLevel = 0;
+      this.state.lastAssayLevel = 0;
       this.seen.delete(EPILOGUE.id);
     }
   }
@@ -3199,10 +3773,17 @@ class Campaign {
 
   getStats() {
     const { drill, bag, pulse, recall, armor } = this.state.upgrades;
+    const bit = equipment("drill", drill), pack = equipment("bag", bag), suit = equipment("armor", armor);
+    const wave = equipment("pulse", pulse), lift = equipment("recall", recall);
     const chapter = this._chapter(), task = this._task(chapter);
     return {
-      drillPower: DRILL[drill], bagCapacity: BAG[bag], maxHp: HP[armor],
-      pulseLevel: pulse, pulseCooldown: PULSE_COOLDOWN[pulse], recallLevel: recall,
+      drillPower: bit.power, oreUnitsPerSecond: bit.oreRate,
+      drillReachBonus: bit.reach, drillBoreBonus: bit.bore,
+      bagCapacity: pack.capacity, loadSpeed: ladenSpeed(pack, sumCargo(this.state.inventory)),
+      maxHp: suit.hp, heatResistance: suit.heat, waterMobility: suit.water,
+      pulseLevel: pulse, pulseCooldown: wave.cooldown,
+      pulseRadius: wave.radius, pulseDamage: wave.damage, pulseStun: wave.stun,
+      recallLevel: recall, recallDelay: lift.delay, deathLossRatio: lift.loss,
       carrySpeed: this._cargo().reduce((pace, cargo) => Math.min(pace, cargo.pace), 1),
       pulseQuestZone: task && alias(task.event) === "pulse_hit" ? zoneOf(chapter, task) : null,
     };
@@ -3238,6 +3819,14 @@ class Campaign {
     const { inventory, upgrades, coins, totalEarned, mineNumber, ended, endlessLevel } = this.state;
     const bagCapacity = BAG[upgrades.bag], bagUsed = sumCargo(inventory), flashback = this.currentFlashback();
     const active = this._chapter(), task = this._task(active), escrow = this._escrow(), completed = this._ready();
+    const assay = assayValue(inventory, endlessLevel, this.state.lastAssayLevel);
+    const endlessAssay = endlessLevel > 0 ? {
+      ...ASSAY, available: assay.available, earned: !assay.available,
+      qualifiedTypes: assay.qualifiedTypes, count: assay.count, estimatedBonus: assay.bonus,
+      description: assay.available
+        ? "Премия за первую смешанную продажу: от 10 образцов, хотя бы 2 вида по 3 или больше."
+        : "Премия за смешанную партию в этом штреке уже получена.",
+    } : null;
     const needsFinale = ended && !this.legacyOwner && endlessLevel === 0;
     const unlockedSites = this.unlockedSites(), cargo = this._cargo(), openGates = this._gates();
     const canStartEndless = ended && endlessLevel === 0 && bagUsed === 0 && !flashback;
@@ -3275,10 +3864,15 @@ class Campaign {
     return {
       coins, goal: COMPANY_PRICE, companyPrice: COMPANY_PRICE, escrow, escrowSpent: ended && !this.legacyOwner ? COMPANY_PRICE : 0,
       totalEarned, bagUsed, bagCapacity, inventory: RESOURCES.map((r) => ({ ...r, count: inventory[r.id] })),
-      upgrades: UPGRADES.map(({ id, label, base, costs, describe }) => ({
-        id, label, level: base + upgrades[id], max: base + costs.length,
-        cost: costs[upgrades[id]] ?? 0, description: describe(upgrades[id]),
-      })),
+      upgrades: UPGRADES.map(group => {
+        const row = upgradeView(group, upgrades[group.id], coins);
+        const gift = !ended && ST.slice(this.closed.size).find(entry => entry.reward?.tools?.[group.id] >= upgrades[group.id] + 1);
+        return gift ? {
+          ...row, giftChapter: gift.id,
+          giftNote: "Этот уровень выдадут бесплатно после главы «" + gift.title + "».",
+        } : row;
+      }),
+      endlessAssay,
       chapter, objective, flashback, ended, endlessLevel, mineNumber, needsFinale,
       canNextMine, canStartEndless, canBuyCompany, buyBlockedReason,
       companyNote: buyBlockedReason || "К оплате из проектного фонда: " + fmt(COMPANY_PRICE) + ".",
@@ -3307,7 +3901,8 @@ class Campaign {
       e = { ...raw, count: accepted };
       result = { ...yes(accepted === space ? "Рюкзак полон. Пора на станцию." : null), accepted };
     } else if (type === "death") {
-      const used = sumCargo(state.inventory), lost = used >= 2 ? Math.max(1, Math.floor(used * 0.4)) : 0;
+      const used = sumCargo(state.inventory), loss = equipment("recall", state.upgrades.recall).loss;
+      const lost = used >= 2 ? Math.max(1, Math.floor(used * loss)) : 0;
       let remaining = lost;
       for (const { id } of RESOURCES) {
         const units = Math.min(remaining, state.inventory[id]);
@@ -3353,13 +3948,16 @@ class Campaign {
         if (!this.canTravel(id)) return no("Станция откроется после предыдущего проекта.");
         return this.currentFlashback() ? no("Сначала прочитай открытое воспоминание.") : { ok: true, siteId: id };
       case "sell-all": {
-        const price = RESOURCES.reduce((sum, r) => sum + s.inventory[r.id] * r.price, 0);
-        if (!price) return no("Рюкзак пуст.");
+        const assay = assayValue(s.inventory, s.endlessLevel, s.lastAssayLevel);
+        if (!assay.base) return no("Рюкзак пуст.");
+        const price = assay.base + assay.bonus;
+        if (assay.bonus) s.lastAssayLevel = s.endlessLevel;
         for (const { id } of RESOURCES) s.inventory[id] = 0;
         s.coins = add(s.coins, price);
         s.totalEarned = add(s.totalEarned, price);
         this.handle({ type: "sale", zone: context?.zone, count: price });
-        return yes("Груз продан: +" + fmt(price) + " монет.");
+        const bonus = assay.bonus ? " В том числе +" + fmt(assay.bonus) + " за смешанную партию." : "";
+        return { ...yes("Груз продан: +" + fmt(price) + " монет." + bonus), basePrice: assay.base, assayBonus: assay.bonus };
       }
       case "buy": {
         const u = UPGRADE_BY_ID.get(id);
@@ -3369,7 +3967,8 @@ class Campaign {
         if (cost > s.coins) return no("На «" + u.label + "» не хватает " + fmt(cost - s.coins) + " монет.");
         s.coins -= cost; s.upgrades[id]++;
         this.handle({ type: "upgrade", zone: context?.zone, item: id, id, level: s.upgrades[id] });
-        return yes("«" + u.label + "»: уровень " + (u.base + s.upgrades[id]) + ".");
+        return yes("«" + u.label + "»: " + equipment(id, s.upgrades[id]).name +
+          ", уровень " + (u.base + s.upgrades[id]) + ".");
       }
       case "buy-company":
         if (s.ended) return no("Контрольный пакет уже у тебя.");
@@ -3392,7 +3991,7 @@ class Campaign {
         if (type === "next-mine" && s.endlessLevel < 1) return no("Сначала открой бесконечные штреки.");
         if (this.currentFlashback()) return no("Сначала прочитай открытую запись.");
         if (sumCargo(s.inventory) > 0) return no("Продай груз перед переходом.");
-        s.endlessLevel = Math.min(999999, s.endlessLevel + 1);
+        s.endlessLevel = add(s.endlessLevel, 1);
         s.mineNumber = add(s.mineNumber, 1);
         return { ...yes("Открыт бесконечный штрек " + fmt(s.endlessLevel) + "."), advanceWorld: true };
       default:
@@ -3427,7 +4026,7 @@ const integer = (n) => ru.format(natural(n));
 const INPUT_KEYS = {
   KeyA: 'left', ArrowLeft: 'left', KeyD: 'right', ArrowRight: 'right',
   KeyS: 'down', ArrowDown: 'down', KeyW: 'jump', ArrowUp: 'jump', Space: 'jump',
-  KeyF: 'drill', KeyQ: 'pulse', KeyE: 'interact', KeyR: 'recall'
+  KeyF: 'drill', ShiftLeft: 'clear-mode', ShiftRight: 'clear-mode', Shift: 'clear-mode', KeyQ: 'pulse', KeyE: 'interact', KeyR: 'recall'
 };
 const SCENE_LABELS = {
   shop: ['СВЯЗЬ / ПОВЕРХНОСТЬ', 'Мастерская'],
@@ -3552,6 +4151,119 @@ function spriteTone(kind, biome, base, boss) {
   return {...base,g:accent,f:boss?'#fff4b8':base.f};
 }
 
+// Hand-pixelled poses. Foot plane stays at the physics hitbox bottom.
+const HERO_TOP = [
+  '......kkkk......','.....khlhhk.....','....khllhhmk....','...khhhhhhmmk...',
+  '...kkbcbdbbkk...','....kbccdbk.....','....kfwwwwk.....','....kfwwfk......',
+  '...ksskkfk......','..kssfrrrk......'
+];
+const HERO_LEGS = {
+  idle: ['..kskkrrmkk.....','..kkfkmvrrrk....','...kfrmmrrk.....','...kkfkkvkk.....','....kfk.kvk.....','...kkkk.kkkk....'],
+  blink: ['..kskkrrmkk.....','..kkfkmvrrrk....','...kfrmmrrk.....','...kkfkkvkk.....','....kfk.kvk.....','...kkkk.kkkk....'],
+  push: ['..kskkrrmkk.....','..kkfkmrrrk.....','...krfrmmk......','...kkfkkmmk.....','..kfvk..kmmk....','..kkkk...kkkk...'],
+  stride: ['..kskkrrmkk.....','..kkfkmrrrk.....','...krrmmrk......','..kfvkkvsk......','..kfk...kvsk....','..kkkk...kkkk...'],
+  pass: ['..kskkrrmkk.....','..kkfkmvrrrk....','...kfrmmrrk.....','...kkfkkvkk.....','....kfkvsk......','...kkkkkkk......'],
+  sweep: ['..kskkrrmkk.....','..kkfkmvrrrk....','...krrmmrrk.....','...kfvkkvsk.....','....kfk.kvk.....','.....kk.kvvk....'],
+  spring: ['..kskkrrmkk.....','..kkfkmrrrk.....','...kfrrmrkk.....','...kkfkkvk......','..kfvkkvvk......','..kkkkkkk.......'],
+  hang: ['..kskkrmmkk.....','..kkfkmrrrrk....','...kfrmrvrk.....','...kkfvkvkk.....','...kfv..kfk.....','...kkk..kkk.....'],
+  fall: ['..kskkrmrkk.....','..kkfkmvrrk.....','...kfrmmrrk.....','..kfvkkvvkk.....','..kfvk..kfvk....','..kkkk..kkkk....'],
+  drill: ['..kskkrrmkkk....','..kkfkmrvrrkk...','...kfrmvrrrkk...','...kfkkmmkk.....','..kfvk..kvk.....','..kkkk..kkkk....'],
+  bore: ['..kskkrrmkk.....','..kkfkmrrrk.....','...kfrmmrrk.....','..kkfkkmmkk.....','..kfvk..kkvk....','..kkkk..kkkk....'],
+  hurt: ['..kskkfmrkk.....','..kkfrfrvrk.....','...kfmvrrrk.....','..kkfkkvvkk.....','..kfvk..kvfk....','..kkkk..kkkk....']
+};
+const HERO_EYE = {blink:'....kbbbbbk.....',hurt:'....kbbddbk.....'};
+const HERO_PALETTE = {k:'#191520',h:'#df914e',l:'#ffd18e',m:'#9b542f',b:'#382a39',c:'#98e8d4',
+  d:'#ddfff0',f:'#ba8667',s:'#68515d',w:'#eabfa1',r:'#dfaa63',v:'#8f5046'};
+const HERO_WAVE = [0,1,2,1,0,-1,-2,-1];
+const heroCache = new Map();
+function heroPose(e,tick,reduce) {
+  if(number(e.hurtFlash)>.067) return 'hurt';
+  if(e.drilling) return number(e.drillY)>.63 ? 'bore' : 'drill';
+  if(!e.grounded) return number(e.vy)<-19 ? 'spring' : number(e.vy)>27 ? 'fall' : 'hang';
+  if(Math.abs(number(e.vx))>3) {
+    if(reduce) return 'stride';
+    const phase=(Math.floor(tick*Math.min(.23,.08+Math.abs(e.vx)/1100))%4+4)%4;
+    return ['push','stride','pass','sweep'][phase];
+  }
+  return !reduce && tick%126>120 ? 'blink' : 'idle';
+}
+function heroFrame(pose,biome) {
+  const key=pose+'/'+biome;
+  if(heroCache.has(key)) return heroCache.get(key);
+  const rows=HERO_TOP.slice();
+  if(HERO_EYE[pose]) rows[5]=HERO_EYE[pose];
+  if(pose==='drill' || pose==='bore') {
+    for(let i=0;i<7;i++) rows[i]='.'+rows[i].slice(0,-1);
+    rows[9]='..ksskrrrmkk....';
+  } else if(pose==='hurt') {
+    for(let i=0;i<7;i++) rows[i]=rows[i].slice(1)+'.';
+  } else if(pose==='fall') rows[9]='.kskskkfrkksk...';
+  else if(pose==='spring') rows[9]='...kskfrrrk.....';
+  rows.push(...HERO_LEGS[pose]);
+  const canvas=document.createElement('canvas');
+  canvas.width=16;canvas.height=rows.length;
+  const pixels=canvas.getContext('2d');
+  const palette={...HERO_PALETTE,c:PLANET_COLOR[biome]||HERO_PALETTE.c};
+  for(let y=0;y<rows.length;y++) for(let x=0;x<16;x++) {
+    const color=palette[rows[y][x]];
+    if(!color) continue;
+    pixels.fillStyle=color;
+    pixels.fillRect(x,y,1,1);
+  }
+  heroCache.set(key,canvas);
+  return canvas;
+}
+function drawAuger(ctx,e,x,y,tick,reduced,ex) {
+  let dx=number(e.drillX,number(e.facing,1)),dy=number(e.drillY);
+  const size=Math.hypot(dx,dy)||1;
+  dx/=size;dy/=size;
+  const cx=x+number(e.w,8)*.5,cy=y+number(e.h,12)*.56;
+  const ox=cx+dx*4,oy=cy+dy*4;
+  const close=ex?.mode==='clear'||e.drillMode==='clear';
+  const final=close?10:8;
+  const phase=reduced?0:Math.floor(tick*(close?1.8:1.2));
+  const px=(n,v=0)=>Math.round(ox+dx*n-dy*v);
+  const py=(n,v=0)=>Math.round(oy+dy*n+dx*v);
+  ctx.fillStyle='#1a1521';
+  for(let j=-2;j<=final;j++) ctx.fillRect(px(j,-1),py(j,-1),2,2);
+  ctx.fillStyle=close?'#bd8455':'#8fa5a9';
+  for(let j=0;j<=final;j++) ctx.fillRect(px(j),py(j),1,1);
+  for(let j=1;j<final;j++) {
+    const side=HERO_WAVE[(phase+j*2)&7]*(close?1:.72);
+    ctx.fillStyle=side>0?(close?'#ffbc76':'#dae5de'):(close?'#9f6255':'#768690');
+    ctx.fillRect(px(j,side),py(j,side),1,1);
+  }
+  const tip=ex?.yielded||ex?.state==='cutting'?'#ffd5a0':close?'#ffb371':'#cab9a8';
+  ctx.fillStyle=tip;
+  ctx.fillRect(px(final),py(final),1,1);
+  if(ex?.yielded || !reduced && ex?.state==='hard' && (tick&7)<2) {
+    ctx.fillStyle='#ffbf7e';
+    ctx.fillRect(px(final+1,2),py(final+1,2),1,1);
+    if(!reduced) {
+      ctx.fillRect(px(final+3,-2),py(final+3,-2),1,1);
+      ctx.fillRect(px(final+1,-3),py(final+1,-3),1,1);
+    }
+  }
+}
+function drawHero(ctx,e,px,py,tick,reduced,biome,ex) {
+  const pose=heroPose(e,tick,reduced),frame=heroFrame(pose,biome);
+  const x=Math.round(px+(e.w-frame.width)*.5),base=Math.round(py+e.h-frame.height);
+  const y=!reduced&&pose==='pass'?base-1:base;
+  const flip=number(e.facing,1)<0;
+  ctx.save();
+  ctx.imageSmoothingEnabled=false;
+  ctx.translate(x+(flip?frame.width:0),y);
+  if(flip) ctx.scale(-1,1);
+  ctx.drawImage(frame,0,0);
+  ctx.restore();
+  if(e.drilling) drawAuger(ctx,e,px,py,tick,reduced,ex);
+  if(pose==='hurt' && !reduced) {
+    ctx.fillStyle='#f5aa89';
+    ctx.fillRect(x+4,y-2,2,1);
+    ctx.fillRect(x+9,y-4,1,2);
+  }
+}
+
 const spriteCache = new Map();
 function getSprite(kind, step, biome, boss) {
   const key = [kind,step,biome,boss].join('/');
@@ -3580,8 +4292,12 @@ function getSprite(kind, step, biome, boss) {
   return buffer;
 }
 
-function renderSprite(ctx, entity, px, py, tick, reduced, biome) {
+function renderSprite(ctx, entity, px, py, tick, reduced, biome, extraction) {
   const kind = entity.kind || entity.type;
+  if (kind === 'player') {
+    drawHero(ctx,entity,px,py,Math.floor(number(tick)),reduced,biome,extraction);
+    return;
+  }
   if (!sprites[kind]) return;
   const ix = Math.floor(number(tick) / 8);
   const animated = kind === 'wisp' || (Math.abs(number(entity.vx)) > .06 && entity.grounded !== false);
@@ -3605,11 +4321,6 @@ function renderSprite(ctx, entity, px, py, tick, reduced, biome) {
     ctx.fillStyle = '#ffb36f';
     ctx.fillRect(Math.floor(dw / 2) - 2, -2, 5, 1);
     ctx.fillRect(Math.floor(dw / 2), -4, 1, 2);
-  }
-  if (kind === 'player' && entity.drilling) {
-    // The engine draws the drill at the actual aiming angle. This is the lamp on the sleeve.
-    ctx.fillStyle = '#ffd395';
-    ctx.fillRect(dw - 3, Math.round(dh * .66), 1, 1);
   }
   ctx.restore();
 }
@@ -3646,7 +4357,7 @@ function shaleColor(y, tone = [0,0,0]) {
   return 'rgb(' + shaleTints[i].map((v, k) => Math.round(CLAMP(v + tone[k] + p * (n[k] - v),0,255))).join(',') + ')';
 }
 
-function drawStation(ctx, x, floor, motion, accent) {
+function drawStation(ctx, x, floor, motion, accent, state) {
   const left = x - 14;
   const top = floor - 22;
   // Counter, support legs and a bright service lantern. Decorative, not terrain.
@@ -3679,6 +4390,48 @@ function drawStation(ctx, x, floor, motion, accent) {
   stripe('#44313a', 31, 18, 5, 4);
   stripe('#815854', 31, 18, 4, 1);
   stripe('#aa7859', 33, 20, 1, 2);
+  // Winch drum, rail and lift cage all share the station's actual anchor.
+  const travel = state?.canTravel === true;
+  const moving = number(state?.recallRemaining) > 0;
+  const cycle = Math.floor(motion / (moving ? 7 : 19)) % 6;
+  const lift = moving ? Math.min(6, Math.round((1-CLAMP(state.recallRemaining/Math.max(.1,number(state.recallDuration,2.8)),0,1))*6)) : Math.abs(cycle-3);
+  stripe('#251d28', 36, 2, 13, 20);
+  stripe('#775862', 36, 2, 2, 20);
+  stripe('#594553', 47, 2, 2, 20);
+  stripe('#946254', 35, 2, 15, 2);
+  stripe('#5e434e', 41, 4, 1, 8+lift);
+  stripe('#674c56', 38, 12+lift, 9, 5);
+  stripe('#a77a66', 38, 12+lift, 9, 1);
+  stripe('#231a28', 40, 13+lift, 5, 3);
+  stripe(moving?'#ffbe80':travel?'#b7ead0':'#ac7d83', 45, 6, 2, 2);
+  stripe('#503844', 36, 0, 8, 2);
+  stripe(cycle%2?'#916c67':'#b78e76', 39+cycle%3, 0, 1, 2);
+}
+function drawStoryProp(ctx, point, x, y, accent, motion, selected, powered) {
+  const bar=(ink,dx,dy,w,h)=>{ctx.fillStyle=ink;ctx.fillRect(x+dx,y+dy,w,h);};
+  const id=point.id||'';
+  const step=(Math.floor(motion/12)+id.length)%5;
+  const lamp=selected ? accent : powered ? '#9ae1c3' : '#aa8b96';
+  if (point.gateRect || point.sensorRect || /relay|pressure|coolant|tape/.test(id)) {
+    // Relay housing and handwheel.
+    bar('#1f1823',-7,-13,14,13);bar('#604b54',-6,-12,12,11);
+    bar('#261e28',-4,-10,8,7);bar('#8b6b68',-2,-9,4,5);
+    bar('#382831',-1,-8,2,3);bar(lamp,step%3-2,-8,1,2);
+    bar('#41313c',-7,-2,14,2);bar(lamp,-5,-11,1,1);
+    if (selected) bar(step<4?accent:'#a48789',4,-11,1,1);
+  } else if (/exit|pier|docks|vote/.test(id)) {
+    // Landing beacon and shutter.
+    bar('#25202b',-2,-14,4,14);bar('#6a525c',-1,-13,2,13);
+    bar('#56404a',-6,-12,12,5);bar('#28232b',-5,-11,10,3);
+    bar(lamp,selected?step-4:-3,-10,selected?4:3,1);
+    bar('#9d7366',-4,-2,8,2);
+  } else {
+    // Case file lectern, lamp and thin scrolling traces.
+    bar('#1f1924',-8,-12,16,12);bar('#654d56',-7,-11,14,10);
+    bar('#35313c',-6,-10,12,5);bar('#302530',-5,-4,10,3);
+    bar(lamp,-5+step,-9,6,1);bar('#97828c',-4,-7,3,1);
+    bar(lamp,5,-11,1,1);bar('#967367',-8,-1,16,1);
+  }
 }
 
 // sky top, haze, horizon, three separate ridges, lamp/floating dust, and cavity tint.
@@ -3740,6 +4493,24 @@ function paintMotif(ctx,x,y,size,kind,dark,light) {
     rect(5,-7,15,1,light);rect(10,-12,6,1,light);rect(12,-23,2,3,light);
   }
 }
+// Atmospheric silhouettes are decoration, not terrain. Paint each pixel
+// sprite once per biome/palette/scale instead of tracing its paths every frame.
+const motifCache = new Map();
+function drawMotif(ctx,x,y,size,kind,dark,light) {
+  const bucket = Math.max(4,Math.min(12,Math.round(size*8)));
+  const key = kind + '/' + bucket + '/' + dark + '/' + light;
+  let art = motifCache.get(key);
+  if (!art) {
+    art = document.createElement('canvas');
+    art.width = art.height = 64;
+    const mosaic = art.getContext('2d');
+    paintMotif(mosaic,8,56,bucket/8,kind,dark,light);
+    motifCache.set(key,art);
+    if (motifCache.size > 96) motifCache.delete(motifCache.keys().next().value);
+  }
+  ctx.drawImage(art,Math.floor(x)-8,Math.floor(y)-56);
+}
+
 function biomeName(world,camera,w) {
   const name = world.activeSite?.biome || world.getBiomeAt?.(number(camera?.x)+w*.5,number(camera?.y));
   return PLANET_ART[name] ? name : 'coal';
@@ -3787,7 +4558,7 @@ function renderBackdrop(ctx, camera = {}, world = {}, frame = 0, state = {}, red
     const mark = Math.floor(parallax/77), rem = parallax-mark*77;
     for (let i=-1;i<=Math.ceil(w/77)+1;i++) {
       const pick=dustHash(mark+i,4,seed);
-      paintMotif(ctx,i*77-rem+Math.floor(pick*25),horizon+2,.65+pick*.65,motif,close,accent+'76');
+      drawMotif(ctx,i*77-rem+Math.floor(pick*25),horizon+2,.65+pick*.65,motif,close,accent+'76');
     }
     fogSlope(ctx,w,horizon+25,localX*.52,seed+71,close);
     ctx.fillStyle = accent+'72';
@@ -3800,7 +4571,7 @@ function renderBackdrop(ctx, camera = {}, world = {}, frame = 0, state = {}, red
   }
   ctx.save();
   const stationX = Math.round(number(world.shop?.x, -200) - cx);
-  if (horizon > -2 && horizon < h + 22 && stationX > -22 && stationX < w + 22) drawStation(ctx, stationX, horizon, motion, accent);
+  if (horizon > -2 && horizon < h + 22 && stationX > -40 && stationX < w + 22) drawStation(ctx, stationX, horizon, motion, accent, state);
   const start = Math.max(0, horizon);
   ctx.beginPath();
   ctx.rect(0, start, w, Math.max(0, h - start));
@@ -3812,7 +4583,7 @@ function renderBackdrop(ctx, camera = {}, world = {}, frame = 0, state = {}, red
     for (let i=-1;i<=Math.ceil(w/gap)+1;i++) {
       const v=dustHash(i+bx,j+by,seed);
       if (v<.32) continue;
-      paintMotif(ctx, i*gap-sx+v*32,j*51-byOffset+28,.55+v*.45,motif,far+'3d',accent+'36');
+      drawMotif(ctx, i*gap-sx+v*32,j*51-byOffset+28,.55+v*.45,motif,far+'3d',accent+'36');
     }
   }
   const ox = Math.floor(cx * .58 / 23);
@@ -3840,6 +4611,18 @@ function renderBackdrop(ctx, camera = {}, world = {}, frame = 0, state = {}, red
     }
   }
   ctx.restore();
+  const points = world.activeSite?.storySites;
+  if(Array.isArray(points)) {
+    const wanted=state.campaign?.interactionIds;
+    const gates=state.campaign?.openGates;
+    for(const point of points) {
+      const x=Math.round(point.x-cx), y=Math.round(point.y+6-cy);
+      if(x < -9 || x > w+9 || y < 0 || y > h+15) continue;
+      const ready=Array.isArray(wanted) && wanted.includes(point.id);
+      const fed=Array.isArray(gates) && gates.includes(point.id);
+      drawStoryProp(ctx,point,x,y,accent,motion,ready,fed);
+    }
+  }
 }
 
 function audioRack() {
@@ -3912,14 +4695,14 @@ function createUI({ onAction = () => {} } = {}) {
     'hud-coins', 'hud-pulse', 'hud-goal-label', 'hud-goal', 'hp-meter', 'bag-meter', 'pulse-meter', 'goal-meter',
     'screen-mark', 'shaft-label', 'toast', 'notice', 'shop-prompt', 'touch-pad', 'keyboard-strip', 'dialog-layer',
     'dialog', 'dialog-title', 'dialog-kicker-text', 'dialog-close', 'market-bag', 'market-coins', 'inventory',
-    'sell-button', 'sell-value', 'upgrades', 'company-row', 'company-button', 'company-note', 'company-price',
+    'sell-button', 'sell-value', 'upgrades', 'market-assay', 'assay-label', 'assay-info', 'company-row', 'company-button', 'company-note', 'company-price',
     'new-mine-row', 'new-mine-title', 'new-mine-note', 'new-mine-button', 'pause-sound', 'reset-button',
     'flashback-text', 'flashback-lines', 'finale-earned', 'objective-line', 'objective-stamp', 'objective-text',
     'recall-label', 'touch-recall-label', 'atlas-button', 'journal-button', 'interaction-label',
     'atlas-size', 'atlas-count', 'atlas-zones', 'atlas-pins', 'atlas-edge', 'atlas-list',
     'site-state', 'site-title', 'site-position', 'site-detail', 'travel-button', 'company-progress',
     'journal-count', 'journal-chapter', 'journal-summary', 'journal-progress', 'journal-objectives',
-    'journal-archive-count', 'journal-archive'
+    'journal-archive-count', 'journal-archive', 'extract-status', 'extract-mode', 'extract-label', 'extract-meter'
   ].map((id) => [id, byId(id)]));
   const shell = els['game-shell'];
   const canvas = els.scene;
@@ -3935,7 +4718,7 @@ function createUI({ onAction = () => {} } = {}) {
   const coarse = window.matchMedia('(any-pointer: coarse)');
   const reduce = window.matchMedia('(prefers-reduced-motion: reduce)');
   let touch = Boolean(coarse.matches || navigator.maxTouchPoints);
-  let pendingDrill = false;
+  let pendingDrill = false, pendingClear = false;
   let transientAim = null;
   let pointerAim = null;
   let pointerDrag = null;
@@ -3944,7 +4727,7 @@ function createUI({ onAction = () => {} } = {}) {
   let current = { screen: 'title' };
   let marketKey = '', atlasKey = '', journalKey = '', sceneKey = '', selectedSite = '';
   let atlasButtons = [];
-  let frameWorld = null, frameBiome = 'coal';
+  let frameWorld = null, frameBiome = 'coal', frameExtraction = null;
   let wasGame = false;
   let wasMuted;
   let restoreFocus = null;
@@ -3985,7 +4768,10 @@ function createUI({ onAction = () => {} } = {}) {
   const enterControl = (control) => {
     if (!gameLive()) return;
     if (edgeNames[control]) edges[edgeNames[control]] = true;
-    if (control === 'drill') pendingDrill = true;
+    if (control === 'drill' || control === 'clear') {
+      pendingDrill = true;
+      pendingClear = control === 'clear' || pressed('clear-mode');
+    }
   };
   const releaseCapture = (target, id) => {
     try { if (target.hasPointerCapture(id)) target.releasePointerCapture(id); } catch { /* may already be gone */ }
@@ -3999,7 +4785,7 @@ function createUI({ onAction = () => {} } = {}) {
       releaseCapture(item.node, id);
     }
     for (const k of Object.keys(edges)) edges[k] = false;
-    pendingDrill = false;
+    pendingDrill = pendingClear = false;
     transientAim = null;
     pointerAim = null;
     if (pointerDrag) {
@@ -4010,18 +4796,20 @@ function createUI({ onAction = () => {} } = {}) {
   };
   const readInput = () => {
     if (!gameLive()) {
-      return { move: 0, jump: false, jumpPressed: false, drill: false, aimX: null, aimY: null, aimDown: false, pulsePressed: false, interactPressed: false, recallPressed: false };
+      return { move: 0, jump: false, jumpPressed: false, drill: false, drillClear: false, aimX: null, aimY: null, aimDown: false, pulsePressed: false, interactPressed: false, recallPressed: false };
     }
     const aim = pointerDrag?.aim ?? transientAim ?? pointerAim;
     const jump = pressed('jump');
+    const drill = pressed('drill') || pressed('clear') || pointerDrag !== null || pendingDrill;
     const value = {
       move: Number(pressed('right')) - Number(pressed('left')),
-      jump, drill: pressed('drill') || pointerDrag !== null || pendingDrill,
+      jump, drill,
+      drillClear: drill && (pressed('clear-mode') || pressed('clear') || pendingClear),
       aimX: aim?.x ?? null, aimY: aim?.y ?? null, aimDown: pressed('down'),
       ...edges
     };
     for (const k of Object.keys(edges)) edges[k] = false;
-    pendingDrill = false;
+    pendingDrill = pendingClear = false;
     transientAim = null;
     return value;
   };
@@ -4052,6 +4840,7 @@ function createUI({ onAction = () => {} } = {}) {
     transientAim = aim;
     if (event.pointerType !== 'touch') pointerAim = aim;
     pendingDrill = true;
+    pendingClear = pressed('clear-mode');
     try { canvas.setPointerCapture(event.pointerId); } catch { /* not every pointer can be captured */ }
     event.preventDefault();
   });
@@ -4267,7 +5056,20 @@ function createUI({ onAction = () => {} } = {}) {
       li.textContent = 'Нет доступных улучшений.';
       fragment.append(li);
     }
-    for (const up of items) {
+    const categories={excavation:'БУРЕНИЕ',equipment:'ЭКИПИРОВКА',devices:'ПРИБОРЫ'};
+    const groups=Object.keys(categories);
+    const groupOf=up=>up.category || (up.id==='drill'?'excavation':up.id==='bag'||up.id==='armor'?'equipment':'devices');
+    const sortOf=up=>Math.max(0,groups.indexOf(groupOf(up))+1)||groups.length+1;
+    let group='';
+    for (const up of items.slice().sort((a,b)=>sortOf(a)-sortOf(b))) {
+      const nextGroup=groupOf(up);
+      if(nextGroup!==group) {
+        group=nextGroup;
+        const heading=document.createElement('li');
+        heading.className='upgrade-group';
+        heading.textContent=categories[group] || 'УЛУЧШЕНИЯ';
+        fragment.append(heading);
+      }
       const li = document.createElement('li');
       li.className = 'upgrade';
       const copy = document.createElement('div');
@@ -4281,7 +5083,31 @@ function createUI({ onAction = () => {} } = {}) {
       const why = document.createElement('span');
       why.className = 'upgrade-desc';
       why.textContent = up.description || '';
-      copy.append(label, why);
+      copy.append(label);
+      const rank=natural(up.level), cap=Math.max(1,natural(up.max));
+      if(up.currentName || up.nextName) {
+        const model=document.createElement('span');
+        model.className='upgrade-model';
+        model.textContent=(up.currentName || '')+(up.nextName ? (up.currentName?' → ':'')+up.nextName : '');
+        copy.append(model);
+      }
+      copy.append(why);
+      if(up.giftNote) {
+        const gift=document.createElement('span');
+        gift.className='upgrade-gift';
+        gift.textContent=up.giftNote;
+        copy.append(gift);
+      }
+      const rail=document.createElement('span');
+      rail.className='upgrade-rail';
+      rail.setAttribute('aria-hidden','true');
+      for(let i=0;i<Math.min(12,cap);i++) {
+        const node=document.createElement('i');
+        if(i<rank) node.className='set';
+        else if(i===rank) node.className='next';
+        rail.append(node);
+      }
+      copy.append(rail);
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'button secondary';
@@ -4290,7 +5116,9 @@ function createUI({ onAction = () => {} } = {}) {
       const full = number(up.level) >= number(up.max);
       const cost = natural(up.cost);
       button.textContent = full ? 'Макс.' : integer(cost) + ' ¤';
-      button.disabled = full || cost > coins;
+      button.disabled = full || up.canBuy === false || cost > coins;
+      const shortfall=natural(up.shortfall ?? Math.max(0,cost-coins));
+      if(!full && shortfall>0) button.title='Не хватает '+integer(shortfall)+' ¤';
       button.setAttribute('aria-label', full ? label.textContent + ': максимум' : 'Купить: ' + (up.label || 'улучшение') + ', ' + integer(cost) + ' монет');
       if (oldFocus === button.dataset.id && !button.disabled) replacement = button;
       li.append(copy, button);
@@ -4471,11 +5299,19 @@ function createUI({ onAction = () => {} } = {}) {
     const canNextMine = (state.canNextMine ?? c.canNextMine ?? (bag === 0)) && bag === 0;
     const legacyStarter = Boolean(own && !endless && c.storyLog?.restoreArchive);
     const legacyReady = legacyStarter && c.canStartEndless === true && bag === 0;
-    const key = JSON.stringify([bag, cap, coins, goal, funds, reason, own, endless, canBuyCompany, canNextMine, legacyStarter, legacyReady, c.mineNumber, c.mineDescription, inventory, upgrades]);
+    const assay=c.endlessAssay;
+    const key = JSON.stringify([bag, cap, coins, goal, funds, reason, own, endless, canBuyCompany, canNextMine, legacyStarter, legacyReady, c.mineNumber, c.mineDescription, inventory, upgrades, assay]);
     if (marketKey === key) return;
     marketKey = key;
     setText(els['market-bag'], integer(bag) + ' / ' + integer(cap));
     setText(els['market-coins'], integer(coins) + ' ¤');
+    hide(els['market-assay'],!assay || !endless);
+    if(assay) {
+      const bonus=natural(assay.estimatedBonus);
+      setText(els['assay-label'],assay.earned ? 'Пробирная премия получена' : bonus>0&&assay.available ?
+        'Пробирная премия: +' + integer(bonus) + ' ¤' : 'Пробирная премия');
+      setText(els['assay-info'],assay.description || 'Собери смешанную партию руды.');
+    }
     buildInventory(inventory);
     buildUpgrades(upgrades, coins);
     const sale = inventory.reduce((value, entry) => value + natural(entry.count) * natural(entry.price), 0);
@@ -4593,6 +5429,23 @@ function createUI({ onAction = () => {} } = {}) {
     }
     setMode(view);
     if (view === 'flashback') setText(els['dialog-title'], c.flashback.title || SCENE_LABELS.flashback[1]);
+    const ex = current.extraction;
+    const activeCut = Boolean(game && !view && ex && ex.state !== 'idle' && (ex.active ?? current.player?.drilling));
+    hide(els['extract-status'], !activeCut);
+    if (activeCut) {
+      const material = ex.label || ({9:'медь',10:'серебро',11:'жар-руда',12:'реликт',
+        copper:'медь',silver:'серебро',ember:'жар-руда',relic:'реликт'})[ex.material];
+      const mode = ex.mode === 'clear' ? 'clear' : 'extract';
+      const state = ex.state;
+      const labels = {full:'Рюкзак полон',hard:'Нужен более мощный бур',clearing:'Расчистка породы · руда остаётся',
+        sampling:material ? 'Проба · ' + material : 'Поиск жилы',
+        cutting:material ? 'Извлечение · ' + material : 'Выемка породы'};
+      if(els['extract-status'].dataset.mode!==mode) els['extract-status'].dataset.mode=mode;
+      if(els['extract-status'].dataset.status!==state) els['extract-status'].dataset.status=state;
+      setText(els['extract-mode'], mode === 'clear' ? 'ПРОБОЙ' : 'ВЫЕМКА');
+      setText(els['extract-label'], labels[state] || 'Бурение');
+      markProgress(els['extract-meter'], ex.progress);
+    }
     const prompt = 'interactionPrompt' in current ? current.interactionPrompt :
       current.nearStoryInteraction ? {kind:'story',label:c.storyInteraction?.label || 'Осмотреть'} :
       current.nearShop ? {kind:'shop',label:'Мастерская'} : null;
@@ -4621,6 +5474,16 @@ function createUI({ onAction = () => {} } = {}) {
       }
       ctx.restore();
     }
+    const ex = state?.extraction;
+    if (camera && ex && ex.state !== 'idle' && ex.active && Number.isFinite(ex.targetX) && Number.isFinite(ex.targetY)) {
+      const x=Math.round(ex.targetX-camera.x), y=Math.round(ex.targetY-camera.y);
+      if (x>=4 && y>=4 && x<ctx.canvas.width-4 && y<ctx.canvas.height-4) {
+        ctx.fillStyle = ex.state === 'hard' || ex.state === 'full' ? '#ffad8b' : ex.mode === 'clear' ? '#f8c890' : '#aeead1';
+        ctx.fillRect(x-3,y-3,2,1);ctx.fillRect(x-3,y+3,2,1);
+        ctx.fillRect(x+2,y-3,2,1);ctx.fillRect(x+2,y+3,2,1);
+        if(ex.progress>0) ctx.fillRect(x-4,y+5,Math.max(1,Math.floor(9*CLAMP(ex.progress,0,1))),1);
+      }
+    }
     const aim = pointerDrag?.aim || pointerAim;
     if (!aim) return;
     const x = Math.round(aim.x);
@@ -4643,11 +5506,12 @@ function createUI({ onAction = () => {} } = {}) {
     prefersReducedMotion: () => reduce.matches,
     drawBackdrop: (ctx, camera, world, frame, state) => {
       frameWorld = world;
+      frameExtraction = state?.extraction || null;
       frameBiome = biomeName(world,camera,ctx.canvas.width);
       renderBackdrop(ctx,camera,world,frame,state,reduce.matches);
     },
     drawSprite: (ctx, entity, x, y, tick) => renderSprite(ctx,entity,x,y,tick,reduce.matches,
-      frameBiome === 'coal' && entity.kind !== 'player' ? entity.biome || frameBiome : frameBiome),
+      frameBiome === 'coal' && entity.kind !== 'player' ? entity.biome || frameBiome : frameBiome,frameExtraction),
     drawOverlay,
     update,
     sound: audio.play
@@ -5119,6 +5983,7 @@ function boot() {
   if (!ctx) throw Error('2D context unavailable');
   ctx.imageSmoothingEnabled = false;
   const camera = { x: 0, y: 0, w: canvas.width, h: canvas.height };
+  const effects = { reducedMotion: false, frame: 0 };
   const portrait = window.matchMedia('(max-width: 600px) and (orientation: portrait)');
 
   function adaptStage() {
@@ -5406,7 +6271,8 @@ function boot() {
       return;
     }
     const level = clamp(Math.floor(stats.recallLevel || 0), 0, RECALL_DELAYS.length - 1);
-    recallRemaining = recallDuration = RECALL_DELAYS[level];
+    recallRemaining = recallDuration = numeric(stats.recallDelay)
+      ? clamp(stats.recallDelay, 0.1, 8) : RECALL_DELAYS[level];
     notify('Маяк вытягивает тебя к подъёмнику…', recallDuration);
     sound('pulse');
   }
@@ -5604,6 +6470,7 @@ function boot() {
       nearStoryInteraction: prompt?.kind === 'story', interactionPrompt: prompt,
       canNextMine: view.canNextMine === true && view.bagUsed === 0,
       pulseRemaining: engine.pulseRemaining ?? 0, pulseDuration: engine.pulseDuration ?? stats.pulseCooldown,
+      extraction: engine.extraction ?? null, drillTarget: engine.drillTarget ?? null,
       recallRemaining, recallDuration,
       aimScreenX: pointer.aimX ?? null, aimScreenY: pointer.aimY ?? null,
       notice: storageFailed ? 'Прогресс не сохраняется в этом браузере.' : '',
@@ -5615,9 +6482,11 @@ function boot() {
     const data = state(now);
     ctx.fillStyle = '#161221';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ui.drawBackdrop?.(ctx, camera, world, visualFrame, data);
-    world.draw(ctx, camera);
-    engine.draw(ctx, camera, ui.drawSprite, { reducedMotion: ui.prefersReducedMotion?.() === true });
+    effects.reducedMotion = ui.prefersReducedMotion?.() === true;
+    effects.frame = effects.reducedMotion ? 0 : visualFrame;
+    ui.drawBackdrop?.(ctx, camera, world, effects.frame, data);
+    world.draw(ctx, camera, effects);
+    engine.draw(ctx, camera, ui.drawSprite, effects);
     ui.drawOverlay?.(ctx, data, camera);
     if (hudDirty || now - lastHud >= 70) {
       ui.update(data);
@@ -5641,7 +6510,10 @@ function boot() {
         queuedDrill = null;
         for (const key of EDGE_KEYS) edges[key] = false;
       } else {
-        if (input.drill) queuedDrill = { drill: true, aimX: input.aimX, aimY: input.aimY, aimDown: input.aimDown };
+        if (input.drill) queuedDrill = {
+          drill: true, drillClear: !!input.drillClear,
+          aimX: input.aimX, aimY: input.aimY, aimDown: input.aimDown,
+        };
         for (const key of EDGE_KEYS) if (input[key]) edges[key] = true;
         accum = Math.min(accum + dt, STEP * MAX_STEPS);
         let remaining = MAX_STEPS;
