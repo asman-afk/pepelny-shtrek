@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#151116">
-  <meta name="description" content="Подземный рогалик о шахтёре, одной подписи и тайне под пеплом.">
-  <title>Пепельный штрек</title>
+  <meta name="description" content="Подземный рогалик: одиннадцать районов пепельной планеты, добыча руды и дело пропавшей смены.">
+  <title>Пепельный штрек · Планета пепла</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiIgc2hhcGUtcmVuZGVyaW5nPSJjcmlzcEVkZ2VzIj4KICA8cGF0aCBmaWxsPSIjMjMxYTIzIiBkPSJNMCA0aDRWMGgyNHY0aDR2MjRoLTR2NEg0di00SDBaIi8+CiAgPHBhdGggZmlsbD0iIzQzMzAzYSIgZD0iTTQgMmgyNHYySDR6bS0yIDJoMnYyNEgyem0yNiAwaDJ2MjRoLTJ6TTQgMjhoMjR2Mkg0eiIvPgogIDxwYXRoIGZpbGw9IiNmZmIwNjAiIGQ9Ik04IDEyaDRWOGgyVjZoNHYyaDJ2NGg0djEyaC0zdjJIMTF2LTJIOFptNiAwaDR2LTJoLTRaIi8+CiAgPHBhdGggZmlsbD0iIzhjNTI0OSIgZD0iTTEwIDE0aDEydjhIMTB6Ii8+CiAgPHBhdGggZmlsbD0iI2ZmZGViMCIgZD0iTTE1IDEzaDN2NWgydjRoLTd2LTRoMnoiLz4KICA8cGF0aCBmaWxsPSIjZmZjMjdjIiBkPSJNMTIgMjRoOHYyaC04eiIvPgo8L3N2Zz4K">
-  <link rel="stylesheet" href="./style.css?v=683fd2a9d">
+  <link rel="stylesheet" href="./style.css?v=992e9a45c">
 </head>
 <body>
   <main id="game-shell" data-screen="title">
@@ -17,6 +17,16 @@
         <div><span class="wordmark-name">Пепельный штрек</span><span class="wordmark-id">СВЯЗЬ / АШ–01</span></div>
       </div>
       <div class="mast-actions">
+        <button type="button" id="atlas-button" class="icon-button mast-map" data-local="atlas" aria-label="Атлас планеты" title="Атлас (M)" hidden>
+          <svg viewBox="0 0 18 18" width="18" height="18" aria-hidden="true">
+            <path d="M2.5 4.5l4-2 5 2 4-2v11l-4 2-5-2-4 2zm4-2v11m5-9v11" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <button type="button" id="journal-button" class="icon-button mast-log" data-local="journal" aria-label="Журнал улик" title="Журнал (J)" hidden>
+          <svg viewBox="0 0 18 18" width="18" height="18" aria-hidden="true">
+            <path d="M3.5 3h11v12h-11zM6 3v12m2-9.5h4m-4 3h4m-4 3h2" fill="none" stroke="currentColor" stroke-width="1.35"/>
+          </svg>
+        </button>
         <button type="button" class="icon-button" data-action="toggle-mute" aria-label="Выключить звук" title="Выключить звук" aria-pressed="false">
           <svg class="sound-icon" viewBox="0 0 18 18" width="18" height="18" aria-hidden="true">
             <path d="M3 7h3l4-3v10l-4-3H3z" fill="currentColor"/>
@@ -35,30 +45,30 @@
       <div class="gauge gauge-bag"><div class="gauge-line"><span>Рюкзак</span><strong id="hud-bag">0 / 0</strong></div><div id="bag-meter" class="meter" role="progressbar" aria-label="Место в рюкзаке" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i></div></div>
       <div class="gauge gauge-readout"><div class="gauge-line"><span>Глубина</span><strong id="hud-depth">0 м</strong></div><div class="gauge-line"><span>Монеты</span><strong id="hud-coins">0</strong></div></div>
       <div class="gauge gauge-pulse"><div class="gauge-line"><span>Импульс</span><strong id="hud-pulse">Готов</strong></div><div id="pulse-meter" class="meter" role="progressbar" aria-label="Заряд импульса" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"><i></i></div></div>
-      <div class="gauge gauge-debt"><div class="gauge-line"><span id="hud-goal-label">Выкуп</span><strong id="hud-goal">0 / 0</strong></div><div id="goal-meter" class="meter" role="progressbar" aria-label="Монеты на выкуп" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i></div></div>
+      <div class="gauge gauge-debt"><div class="gauge-line"><span id="hud-goal-label">Выкуп</span><strong id="hud-goal">0 / 0</strong></div><div id="goal-meter" class="meter" role="progressbar" aria-label="Взнос на выкуп" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i></div></div>
     </section>
 
     <div class="play-layout">
       <div id="stage" class="stage">
         <canvas id="scene" width="384" height="216" tabindex="-1" aria-label="Игровое поле шахты">Нужен браузер с поддержкой Canvas.</canvas>
         <section id="title-screen" class="title-screen" aria-labelledby="hero-title">
-          <div class="poster-coordinates" aria-hidden="true">01 / 04 <b>&#9642;</b><br>ШТРЕК АШ–01</div>
+          <div class="poster-coordinates" aria-hidden="true">11 РАЙОНОВ <b>&#9642;</b><br>ПЛАНЕТА АШ–01</div>
           <div class="title-content">
-            <p class="kicker"><span></span> ПОДЗЕМНЫЙ РОГАЛИК</p>
+            <p class="kicker"><span></span> ПЛАНЕТА ПОД ПЕПЛОМ</p>
             <h1 id="hero-title">Пепельный<br><em>штрек</em></h1>
-            <p class="hero-copy">Бури породу, выкупи шахту и узнай, что компания спрятала под пеплом.</p>
+            <p class="hero-copy">Одиннадцать районов, исчезнувшая смена и шахта, которую предстоит выкупить.</p>
             <div class="hero-actions">
               <button id="start-button" class="button primary" type="button" data-action="start"><span id="start-label">Спуститься</span><b aria-hidden="true">↓</b></button>
               <button class="button quiet" type="button" data-local="help">Как играть</button>
             </div>
             <button class="text-button title-reset" id="title-reset" type="button" data-local="reset" hidden>Сбросить сохранение</button>
           </div>
-          <div class="poster-label" aria-hidden="true"><i></i>ГОРИЗОНТ 01 <span>//</span> ПЕПЕЛ</div>
+          <div class="poster-label" aria-hidden="true"><i></i>ГОРИЗОНТ 01 <span>//</span> АТЛАС ОТКРЫТ</div>
           <noscript><div class="noscript">Включи JavaScript, чтобы начать спуск.</div></noscript>
         </section>
         <div class="screen-mark" id="screen-mark" aria-hidden="true" hidden><span></span><span id="shaft-label">ШТРЕК 01</span></div>
         <div id="notice" class="notice" hidden></div>
-        <button type="button" id="shop-prompt" class="shop-prompt" data-control="interact" hidden><kbd>E</kbd> Мастерская <span aria-hidden="true">↑</span></button>
+        <button type="button" id="shop-prompt" class="shop-prompt" data-control="interact" hidden><kbd>E</kbd> <span id="interaction-label">Мастерская</span><span class="prompt-arrow" aria-hidden="true">↑</span></button>
         <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
       </div>
 
@@ -77,7 +87,7 @@
       </section>
     </div>
 
-    <div id="objective-line" class="objective-line" hidden><span>ЗАДАЧА</span><p id="objective-text"></p></div>
+    <div id="objective-line" class="objective-line" hidden><span id="objective-stamp">ЗАДАЧА</span><p id="objective-text"></p></div>
 
     <footer class="footer">
       <span class="archive-code"><i></i> <span>НЕЗАВИСИМАЯ ШАХТНАЯ СВЯЗЬ</span></span>
@@ -86,7 +96,7 @@
         <span><kbd>W</kbd> прыжок</span>
         <span><kbd>F</kbd> бур</span>
         <span><kbd>Q</kbd> импульс</span>
-        <span><kbd>R</kbd> <span id="recall-label">маяк</span></span>
+        <span><kbd>R</kbd> <span id="recall-label">маяк</span></span><span><kbd>M</kbd> атлас</span><span><kbd>J</kbd> журнал</span>
       </div>
       <button class="text-button" type="button" data-local="help">Управление</button>
     </footer>
@@ -113,7 +123,7 @@
           </div>
         </div>
         <div id="company-row" class="market-operation">
-          <div><h3>Выкупить шахту</h3><p id="company-note">Контрольный пакет даст право открыть архив.</p></div>
+          <div><h3>Выкупить шахту</h3><p id="company-note">Заверши расследование и собери взнос.</p><p id="company-progress"></p></div>
           <button class="button primary" id="company-button" type="button" data-action="buy-company">Выкупить <b id="company-price"></b></button>
         </div>
         <div id="new-mine-row" class="market-operation">
@@ -128,6 +138,8 @@
           <button type="button" class="button primary" data-action="togglePause">Продолжить</button>
           <button type="button" class="button secondary" data-action="toggle-mute" id="pause-sound">Звук включён</button>
           <button type="button" class="button quiet" data-local="help">Управление</button>
+          <button type="button" class="button quiet" data-local="atlas">Атлас</button>
+          <button type="button" class="button quiet" data-local="journal">Журнал</button>
         </div>
         <button id="reset-button" class="text-button danger" type="button" data-local="reset" hidden>Сбросить сохранение</button>
       </section>
@@ -141,14 +153,50 @@
       </section>
 
       <section data-panel="flashback" hidden>
-        <div class="flashback-body"><p id="flashback-text"></p></div>
+        <div class="flashback-body"><p id="flashback-text"></p><div id="flashback-lines" class="scene-lines" hidden></div></div>
         <div class="dialog-actions"><button type="button" class="button primary" data-action="dismiss-flashback">Вернуться в шахту <b aria-hidden="true">↓</b></button></div>
       </section>
 
       <section data-panel="finale" hidden>
-        <p class="dialog-copy">Архив открыт, списки смены восстановлены. Можно оставить лампу на поверхности или взять её в следующую шахту.</p>
+        <p class="dialog-copy">Списки смены восстановлены, права на шахты выкуплены. Атлас не заканчивается на последней странице: впереди новые спуски.</p>
         <div class="finale-stat"><span>Заработано за все спуски</span><strong id="finale-earned">0 монет</strong></div>
         <div class="dialog-actions"><button class="button primary" type="button" data-action="start-endless">В бесконечную шахту <b aria-hidden="true">↓</b></button></div>
+      </section>
+
+      <section data-panel="atlas" hidden>
+        <div class="atlas-overview">
+          <div><span class="micro-label">КАРТОГРАФИЯ / АШ–01</span><h3>Места посадки</h3></div>
+          <div class="atlas-scale"><strong id="atlas-size">65 536 × 16 384</strong><span id="atlas-count">0 / 11 открыто</span></div>
+        </div>
+        <div id="atlas-chart" class="atlas-chart" aria-label="Карта планеты, точки посадки">
+          <div id="atlas-zones" class="atlas-zones" aria-hidden="true"></div>
+          <div id="atlas-pins" class="atlas-pins"></div>
+          <span class="atlas-coordinate origin" aria-hidden="true">0</span>
+          <span class="atlas-coordinate edge" aria-hidden="true" id="atlas-edge"></span>
+        </div>
+        <p class="map-key"><span><i></i> Открыто</span><span><i></i> Ты здесь</span><span><i></i> Требуется открыть</span></p>
+        <div class="atlas-catalog">
+          <ul id="atlas-list" class="atlas-list" aria-label="Районы и места посадки"></ul>
+          <div id="site-card" class="site-card">
+            <p id="site-state" class="micro-label"></p>
+            <h3 id="site-title"></h3>
+            <p id="site-position" class="site-position"></p>
+            <p id="site-detail" class="site-detail"></p>
+            <button type="button" class="button primary wide" id="travel-button" data-action="travel" disabled>Перейти <b aria-hidden="true">→</b></button>
+          </div>
+        </div>
+      </section>
+
+      <section data-panel="journal" hidden>
+        <div class="journal-intro">
+          <span id="journal-count" class="micro-label">ГЛАВА 01</span>
+          <h3 id="journal-chapter">Журнал смены</h3>
+          <p id="journal-summary"></p>
+        </div>
+        <div class="section-heading journal-heading"><h3>Задачи главы</h3><span id="journal-progress"></span></div>
+        <ul id="journal-objectives" class="journal-objectives"></ul>
+        <div class="section-heading journal-heading"><h3>Улики и записи</h3><span id="journal-archive-count"></span></div>
+        <div id="journal-archive" class="journal-archive"></div>
       </section>
 
       <section data-panel="help" hidden>
@@ -160,15 +208,16 @@
           <div><dt><kbd>S</kbd> или <kbd>↓</kbd></dt><dd>Направить бур вниз</dd></div>
           <div><dt><kbd>Q</kbd></dt><dd>Импульс</dd></div>
           <div><dt><kbd>R</kbd></dt><dd>Маяк на поверхность</dd></div>
-          <div><dt><kbd>E</kbd></dt><dd>Мастерская рядом с вывеской</dd></div>
+          <div><dt><kbd>E</kbd></dt><dd>Действие у вывески или сюжетной точки</dd></div>
+          <div><dt><kbd>M</kbd> <kbd>J</kbd></dt><dd>Атлас планеты и журнал улик</dd></div>
           <div><dt><kbd>Esc</kbd></dt><dd>Пауза</dd></div>
         </dl>
-        <p class="help-touch">На телефоне двигайся кнопками под шахтой. Удерживай «Бур» или коснись породы на экране, чтобы выбрать направление. Мастерская открывается кнопкой у вывески.</p>
+        <p class="help-touch">На телефоне двигайся кнопками под шахтой. Удерживай «Бур» или коснись породы на экране, чтобы выбрать направление. Мастерская и сюжетные точки открываются кнопкой на игровом поле. Атлас и журнал доступны в верхней панели.</p>
         <div class="dialog-actions"><button type="button" class="button primary" data-local="close">Понятно</button></div>
       </section>
     </section>
   </div>
 
-  <script defer src="./game.js?v=bb467a686"></script>
+  <script defer src="./game.js?v=79d9baa6f"></script>
 </body>
 </html>

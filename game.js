@@ -2,7 +2,7 @@
 (function () {
 "use strict";
 const modules = Object.create(null);
-modules.world = (() => {
+modules["world-legacy"] = (() => {
 // One logical pixel per cell. Rendering uses lazily rebuilt 48-cell chunks;
 // the material update is separate from rendering and only visits the active view.
 
@@ -623,8 +623,715 @@ class World {
 
 return { TILE, MAT, HARDNESS, MATERIAL_NAME, World };
 })();
-modules.engine = (() => {
-const { MAT } = modules.world;
+modules["planet-layout"] = (() => {
+const { MAT } = modules["world-legacy"];
+
+const PLANET_WIDTH = 65536;
+const PLANET_HEIGHT = 16384;
+const PLANET_SURFACE = 52;
+const CHUNK_SIZE = 64;
+const HOME_ID = 'lift-town';
+const HOME_WIDTH = 768;
+const HOME_HEIGHT = 560;
+
+const COLUMNS = 4, ROWS = 3;
+const C = CHUNK_SIZE;
+const PLANET_CHUNK_COLS = PLANET_WIDTH / C;
+const M = MAT;
+
+// The atlas cells cover the whole planet. Physical districts are deliberately
+// much smaller than their sectors, and their topology is independently seeded.
+const RECORDS = [
+  ['lift-town','Посёлок Подъёмный','coal','shift-board',0,0, 'Угольная мастерская','Доска смен','coal', 'water', '#bb8267'],
+  ['ash-steppe','Пепельная степь','ash','wind-seal',18432,320, 'Гребень наносов','Ветряной коллектор','coal','coal','#d3a16f'],
+  ['glass-cistern','Стеклянная цистерна','glass','pressure-drum',35328,1760, 'Затвор песколовки','Стеклянный резервуар','water','water','#6bced6'],
+  ['echo-quarry','Эховый карьер','echo','voice-reel',53184,3440, 'Карьерные уступы','Эхо-камера','coal','water','#a995df'],
+  ['root-fault','Разлом корней','root','blue-trace',2816,6000, 'Корневой затвор','Камера синего следа','water','lava','#9cbf79'],
+  ['iron-ridge','Железный хребет','iron','control-tape',19584,7328, 'Буровой излом','Диспетчерская печей','lava','lava','#df8863'],
+  ['frost-depot','Склад инейников','frost','cold-ledger',35456,8320, 'Морозная галерея','Холодная кладовая','water','relic','#a2d7f3'],
+  ['brine-docks','Соляные причалы','brine','barge-manifest',52992,9536, 'Соляной эллинг','Отсек причальщиков','water','lava','#94bd97'],
+  ['shaft-six','Шестой штрек','shaft','mira-whistle',4480,11136, 'Красная перемычка','Укрытие шестой смены','lava','relic','#ed8579'],
+  ['archive-ring','Кольцо архива','archive','archive-mirror',20224,12544, 'Архивные кольца','Зеркальная палата','relic','relic','#c5a9e3'],
+  ['council-spire','Башня общин','council','sealed-vote',37120,14080, 'Общий вестибюль','Зал запечатанного голоса','relic','relic','#e0be72'],
+  ['blind-edge','Слепая окраина','shaft',null,0,0, '', '', 'lava','lava','#897287'],
+];
+
+const SOLID_BASE = new Set([M.DIRT,M.ROCK,M.BASALT,M.COAL,M.OBSIDIAN]);
+const RELAY_NAMES = ['Журнал первой смены','Опора ветромера','Рычаг слива','Съёмник эха','Охлаждающий затвор','Пульт блокировки','Холодная опора','Шлюз причала','Перемычка связи','Узел сверки','Пульт кворума'];
+const EXIT_NAMES = ['Площадка доставки','Подветренный карман','Смотровая площадка','Обратный уступ','Корневой обход','Обход печей','Грузовая эстакада','Высокий причал','Верхняя перемычка','Служебное кольцо','Перрон общин'];
+const PAIR = [
+  [M.COPPER,M.SILVER],[M.COPPER,M.COPPER],[M.SILVER,M.SILVER],[M.SILVER,M.COPPER],
+  [M.SILVER,M.EMBER],[M.EMBER,M.COPPER],[M.SILVER,M.EMBER],[M.SILVER,M.EMBER],
+  [M.EMBER,M.EMBER],[M.SILVER,M.EMBER],[M.EMBER,M.SILVER],
+];
+const FLUID = [M.SAND,M.ASH,M.WATER,M.SAND,M.WATER,M.LAVA,M.ASH,M.WATER,M.LAVA,M.STEAM,M.SAND];
+const HEIGHT_STYLE = [0, 28, 6, 41, -13, 36, -29, -24, 67, 8, -16];
+
+function planetMix(n) {
+  n = Math.imul(n ^ (n >>> 16), 0x7feb352d);
+  n = Math.imul(n ^ (n >>> 15), 0x846ca68b);
+  return (n ^ (n >>> 16)) >>> 0;
+}
+const seedAt = (seed,x,y) => planetMix(seed ^ Math.imul(x+1,0x9e3779b9) ^ Math.imul(y+7,0x846ca68b));
+const clamp = (n, a, b) => Math.min(b, Math.max(a,n));
+const planetChunkKey = (cx,cy) => cy * PLANET_CHUNK_COLS + cx;
+function sectorIndexAt(x,y) {
+  const col = clamp(Math.floor(x / (PLANET_WIDTH / COLUMNS)),0,COLUMNS-1);
+  const row = clamp(Math.floor((y * ROWS) / PLANET_HEIGHT),0,ROWS-1);
+  return row * COLUMNS + col;
+}
+function station(id,sectorId,biome,spawn,shop) {
+  return {id,type:'station',name:'Транзитная станция',siteId:id,sectorId,biome,x:shop.x,y:shop.y,radius:27,spawn};
+}
+function point(id, siteId, biome, room, x, name) {
+  return {id,type:'storyPoint',name,siteId,sectorId:siteId,biome,x,y:room.floorY-6,radius:20,roomId:room.id};
+}
+function room(id, name, siteId, biome, x, floorY, w, h) {
+  return {id,name,siteId,biome,x,y:floorY-h,w,h,floorY,spawnX:x+Math.floor(w*0.53)-4,spawnY:floorY-12};
+}
+function homeLayout(home, sector) {
+  const id=HOME_ID, biome=sector.biome;
+  const rooms=home.rooms.map((r,i)=>({
+    ...r, id:i===0?id+'-approach':i===1?id+'-deep':id+'-'+r.id,
+    name:i===0?RECORDS[0][6]:i===1?RECORDS[0][7]:r.name,
+    siteId:id, legacyId:r.id,
+  }));
+  const approach = rooms[0], deep = rooms[1] ?? approach, exit=rooms[2] ?? deep;
+  // The logical home does not change a single old terrain cell or legacy index.
+  const a=point('shift-board',id,biome,deep,deep.spawnX+11,'Доска смен');
+  const b=point(id+'-relay',id,biome,approach,approach.spawnX+8,RELAY_NAMES[0]);
+  const c=point(id+'-exit',id,biome,exit,exit.spawnX+8,EXIT_NAMES[0]);
+  const s=station(id,id,biome,home.spawn,home.shop);
+  return { id,sectorId:id, name:sector.name,biome,accent:sector.accent,x:s.x,y:s.y,
+    bounds:{x:0,y:0,w:HOME_WIDTH,h:HOME_HEIGHT},surfaceY:home.surfaceY,
+    spawn:home.spawn,shop:home.shop,station:s,rooms,storyPoint:a,storySites:[a,b,c],
+  };
+}
+
+function authoredLayout(n, seed, level, sector) {
+  const [id,name,biome,storyId,ox,oy,nameA,nameB,enemyA,enemyB,accent] = RECORDS[n];
+  const stagger = seedAt(seed,ox,oy) % 63 - 31;
+  const w=1740+n*76, h=575+n*17;
+  const sy=oy+57, xa=ox+Math.floor(w*(n===3?0.18:0.23))+stagger;
+  const xb=ox+Math.floor(w*(n===10?0.66:0.64))-stagger;
+  const xe=ox+Math.floor(w*0.885);
+  const aW=92+((n*13)%46), bW=119+((n*19)%50), eW=84+((n*11)%60);
+  const av=sy+74+((n*13)%35)+Math.floor(HEIGHT_STYLE[n]/3);
+  const bv=sy+193+n*8+HEIGHT_STYLE[n];
+  const ev=bv-(n>=5?83:46)+((n*7)%29);
+  const mh=sy+135+((n*11)%85)+HEIGHT_STYLE[n];
+  const rA=room(id+'-approach',nameA,id,enemyA,xa-Math.floor(aW/2),av,aW,39+(n%4)*7);
+  const rB=room(id+'-deep',nameB,id,enemyB,xb-Math.floor(bW/2),bv,bW,55+(n%4)*8);
+  const rE=room(id+'-egress',EXIT_NAMES[n],id,n>=7?'relic':'coal',xe-Math.floor(eW/2),ev,eW,40+(n%5)*4);
+  const spawn={x:ox+35,y:sy-12},shop={x:ox+60,y:sy-6};
+  const st=station(id,id,biome,spawn,shop);
+  const a=point(storyId,id,biome,rB,Math.floor(rB.x+rB.w*0.61),nameB);
+  const b=point(id+'-relay',id,biome,rA,Math.floor(rA.x+rA.w*0.55),RELAY_NAMES[n]);
+  const c=point(id+'-exit',id,biome,rE,Math.floor(rE.x+rE.w*0.58),EXIT_NAMES[n]);
+  const bounds={x:ox,y:oy,w,h};
+  const site={id,sectorId:id,name,biome,accent,x:st.x,y:st.y,bounds,surfaceY:sy,spawn,shop,station:st,rooms:[rA,rB,rE],storyPoint:a,storySites:[a,b,c]};
+  const floor=new Int16Array(w), ceiling=new Int16Array(w), branchF=new Int16Array(w), branchC=new Int16Array(w);
+  floor.fill(-1); ceiling.fill(-1); branchF.fill(-1); branchC.fill(-1);
+  const anchors = [[ox+7,sy],[ox+147,sy],[rA.x,av],[rA.x+rA.w-1,av],
+    [Math.floor((rA.x+rA.w+rB.x)/2),mh],[rB.x,bv],[rB.x+rB.w-1,bv],
+    [rE.x,ev],[rE.x+rE.w-1,ev],[ox+w-23,ev+((n%3)-1)*16]];
+  let prior = sy;
+  for (let i=0;i+1<anchors.length;i++) {
+    const [x0,y0]=anchors[i], [x1,y1]=anchors[i+1];
+    for (let x=x0;x<=x1;x++) {
+      const j=x-ox, t=(x-x0)/Math.max(1,x1-x0);
+      const roomHere=site.rooms.find(q=>x>=q.x&&x<q.x+q.w);
+      const ripple = roomHere || x<=ox+147 ? 0 : Math.sin(t*Math.PI) * Math.sin(x*0.046+stagger) * (n===3?3:2);
+      const fy=clamp(Math.round(y0+(y1-y0)*t+ripple),prior-1,prior+1);
+      prior=fy;
+      floor[j]=fy-oy;
+      const roof=roomHere ? 23+(roomHere.h-23)*Math.sin(Math.PI*(x-roomHere.x)/Math.max(1,roomHere.w-1))**0.65
+        : x<ox+147 ? 35+(n%4)*3 : 23+Math.max(0,Math.sin(x*0.011+stagger))*6;
+      ceiling[j]=floor[j]-Math.round(roof);
+    }
+  }
+  // Continuous secondary roof vein. It rejoins from overhead at either end and
+  // never steals any of the buried main runway's headroom.
+  const forkA=rA.x+rA.w+22, forkB=rB.x+Math.floor(rB.w*0.7);
+  for(let x=forkA;x<=forkB;x++){
+    const j=x-ox, t=(x-forkA)/Math.max(1,forkB-forkA);
+    const rise=(48+((n*17)%52))*Math.sin(Math.PI*t)**1.26;
+    branchF[j]=floor[j]-Math.round(rise);
+    branchC[j]=branchF[j]-17-((n%3)*2);
+  }
+
+  const features=[];
+  function add(type,x,y,w,h,props={}){features.push({type,x,y,w,h,...props});}
+  // Side chambers with steep natural cave walls and branching reward veins;
+  // an unmined lip cannot accidentally release any hot material on the road.
+  const offsets=[-46,45,65];
+  for(const [i,r] of [rA,rB,rE].entries()){
+    const cx=Math.floor(r.x+r.w/2)+offsets[i]+(stagger%9);
+    const rx=19+(n*3+i*11)%29, ry=12+(n*7+i*5)%15;
+    const below=r.floorY+ry+20;
+    const body=FLUID[n];
+    add('pocket',cx-rx,below-ry,rx*2+1,ry*2+1,
+      {cx,cy:below,rx,ry,material:i===2&&n<8?M.SAND:body,casing:body===M.LAVA?M.BASALT:M.ROCK});
+    add('vein',r.x+18,r.floorY+1,32+(n*5+i*7)%26,9,
+      {material:PAIR[n][i%2],density:i<2?0.9:0.75});
+    add('vein',r.x+Math.floor(r.w*0.62),r.floorY+8,22,8,
+      {material:PAIR[n][(i+1)%2],density:0.74});
+  }
+  const dCenters=[0.13,0.32,0.51,0.74,0.93];
+  for(const [k,frac] of dCenters.entries()){
+    const x=ox+Math.floor(w*frac);
+    const fy=floor[x-ox]+oy;
+    const rx=24+(n*7+k*19)%35, ry=14+(k*17+n*9)%19;
+    const down=fy+58+((k*31+n*7)%94);
+    add('pocket',x-rx,down-ry,rx*2+1,ry*2+1,
+      {cx:x,cy:down,rx,ry,material:k%2 ? FLUID[n] : null,casing:k%2&&FLUID[n]===M.LAVA?M.BASALT:M.ROCK});
+    add('vein',x-10,down+ry+5,25,11,{material:PAIR[n][k%2],density:0.8});
+  }
+
+  // Authored mechanisms live below solid safe balconies, so the player can
+  // choose to bore or actuate the gate without being dragged into the outlet.
+  if(n===2){
+    const px=b.x-16, py=rA.floorY+6;
+    add('box',px-2,py-2,59,43,{material:M.BEDROCK});
+    add('box',px,py,17,8,{material:M.WATER});
+    add('box',px+19,py,35,37,{material:M.AIR});
+    add('box',px+17,py+4,2,4,{material:M.ROCK});
+    b.sensorRect={x:px,y:py,w:17,h:8};
+    b.gateRect={x:px+17,y:py+4,w:2,h:4};
+    b.sensor={material:M.WATER,max:6};
+  } else if(n===4){
+    const px=b.x-15, py=rA.floorY+6;
+    add('box',px-2,py-2,35,26,{material:M.BEDROCK});
+    add('box',px,py,31,6,{material:M.WATER});
+    add('box',px,py+6,31,1,{material:M.ROCK});
+    add('box',px,py+7,31,9,{material:M.LAVA});
+    b.sensorRect={x:px,y:py+7,w:31,h:2};
+    b.gateRect={x:px,y:py+6,w:31,h:1};
+    b.sensor={material:M.OBSIDIAN,min:12};
+  }
+  b.gateId=b.gateRect ? b.id : null;
+  if(n===5||n>=8) {
+    add('box',rB.x+Math.floor(rB.w/2)+7,rB.floorY+3,2,2,{material:M.RELIC});
+  }
+  // Solid pieces above the road create different silhouettes at human scale.
+  // Sparse fake geometry is never an obstacle in the player's 8×12 envelope.
+  for (const [i,r] of site.rooms.entries()) {
+    const bar=r.floorY-Math.floor(r.h*0.74), mid=r.x+Math.floor(r.w/2);
+    const motif=n===4?M.TIMBER:n===2||n===7?M.OBSIDIAN:n===9?M.COAL:n===10?M.SAND:M.BASALT;
+    add('beam',mid-20-(i%2)*3,bar,41,2,{material:motif});
+    if(n===4||n===9||n===10){
+      for(const d of [-16,16])add('beam',mid+d,bar+2,2,5,{material:n===4?M.TIMBER:motif});
+    }
+  }
+  return {site,floor,ceiling,branchF,branchC,features,bounds,seed,level,number:n};
+}
+
+function planPlanet(seed, level, home) {
+  const sectors=[], sites=[], layoutByChunk=new Map();
+  for(const [n,record] of RECORDS.entries()){
+    const [id,name,biome,story]=record;
+    const x=(n%COLUMNS)*(PLANET_WIDTH/COLUMNS), colW=PLANET_WIDTH/COLUMNS;
+    const y=Math.ceil(Math.floor(n/COLUMNS)*PLANET_HEIGHT/ROWS);
+    const bottom=Math.ceil((Math.floor(n/COLUMNS)+1)*PLANET_HEIGHT/ROWS);
+    const sector={id,name,biome,x,y,w:colW,h:bottom-y,siteIds:story?[id]:[],accent:record[10], index:n};
+    sectors.push(sector);
+    if(!story) continue;
+    if(n===0){sites.push(homeLayout(home,sector));continue;}
+    const plan=authoredLayout(n,seed,level,sector);
+    const p=plan.bounds;
+    for(let cy=Math.floor(p.y/C);cy<=Math.floor((p.y+p.h-1)/C);cy++){
+      for(let cx=Math.floor(p.x/C);cx<=Math.floor((p.x+p.w-1)/C);cx++){
+        layoutByChunk.set(planetChunkKey(cx,cy),plan);
+      }
+    }
+    sites.push(plan.site);
+  }
+  return {atlas:{width:PLANET_WIDTH,height:PLANET_HEIGHT,planetSurfaceY:PLANET_SURFACE,sectors,sites},layoutByChunk};
+}
+
+function regionalStone(x,y,sector,seed,tape,featureHash){
+  if(x<3||x>=PLANET_WIDTH-3||y>=PLANET_HEIGHT-4) return M.BEDROCK;
+  const surface=PLANET_SURFACE+Math.round(5*Math.sin(x*0.011)+2*Math.sin(x*0.039));
+  if(y<surface) return M.AIR;
+  if(y<surface+11) return M.DIRT;
+  const number=sector.index;
+  // Lateral seam lines stay coherent across every chunk boundary.
+  const strata=(y+tape+30000)%37;
+  if(number===1&&(strata===2||strata===3))return M.SAND;
+  if(number===4&&strata===27&&(featureHash&15)<9)return M.COAL;
+  if(number===6&&strata<2&&(featureHash&15)<7)return M.ASH;
+  if(number===8&&strata>32)return M.OBSIDIAN;
+  if(strata<2&&(featureHash%9===1))return y>3400?M.SILVER:M.COPPER;
+  if(y>11500&&strata===8&&(featureHash&15)===3)return M.EMBER;
+  if((number>=5&&strata<23)||strata>27)return M.BASALT;
+  return (featureHash&255)<4 ? M.COAL : M.ROCK;
+}
+
+function generatePlanetChunk(cx,cy,cell,style,seed,level,sectors,plan) {
+  const x0=cx*C, y0=cy*C, sec=sectors[sectorIndexAt(x0+C/2,y0+C/2)];
+  const geo=seedAt(seed^planetMix(Math.min(999,level)*31337),cx,cy);
+  const ambient=(geo&15)===7 && y0>128;
+  const rx=14+(geo>>>11)%16, ry=7+(geo>>>15)%13;
+  const cavernX=30+((geo>>>6)%7), cavernY=25+((geo>>>20)%14);
+  const pore = geo % 7 === 2 ? M.WATER : geo % 7 === 3&&sec.index>=4 ? M.LAVA : null;
+  const hplan=plan?.bounds;
+  const tapes=new Int16Array(C);
+  for(let dx=0;dx<C;dx++)tapes[dx]=Math.round(10*Math.sin((x0+dx)*0.012)+4*Math.sin((x0+dx)*0.046));
+  for(let dy=0;dy<C;dy++){
+    const y=y0+dy;
+    const yl=hplan?y-hplan.y:-1;
+    for(let dx=0;dx<C;dx++){
+      const x=x0+dx,i=dy*C+dx,hp=seedAt(seed,x,y);
+      style[i]=(hp%41<3) ? 7 : ((hp>>>15)&3)+(((y+tapes[dx]+30000)%23<3)?2:0);
+      if(x<HOME_WIDTH&&y<HOME_HEIGHT){cell[i]=M.AIR;continue;}
+      let m=regionalStone(x,y,sec,seed,tapes[dx],hp);
+      if(ambient&&((dx-cavernX)/rx)**2+((dy-cavernY)/ry)**2<0.93) {
+        m=pore&&dy>=cavernY+4 ? pore : M.AIR;
+      }
+      if(hplan&&yl>=0&&yl<hplan.h){
+        const j=x-hplan.x;
+        if(j>=0&&j<hplan.w){
+          const f=plan.floor[j], roof=plan.ceiling[j], bf=plan.branchF[j], br=plan.branchC[j];
+          if (f>=0) {
+            if(bf>=0&&yl>=br&&yl<bf)m=M.AIR;
+            if(bf>=0&&bf<roof-3&&yl>=bf&&yl<bf+3)m=M.ROCK;
+            if(yl>=Math.max(0,roof)&&yl<f)m=M.AIR;
+            if(yl>=f&&yl<f+4)m=j>=16&&j<=87 ? M.BEDROCK : (j<147||plan.number===1)?M.DIRT:M.ROCK;
+          }
+        }
+      }
+      cell[i]=m;
+    }
+  }
+  if(!plan)return;
+  for(const q of plan.features){
+    if(q.x+q.w<=x0||q.x>=x0+C||q.y+q.h<=y0||q.y>=y0+C)continue;
+    for(let y=Math.max(y0,q.y);y<Math.min(y0+C,q.y+q.h);y++){
+      for(let x=Math.max(x0,q.x);x<Math.min(x0+C,q.x+q.w);x++){
+        const i=(y-y0)*C+x-x0;
+        const lx=x-hplan.x, fy=plan.floor[lx]+hplan.y, roof=plan.ceiling[lx]+hplan.y;
+        if(q.type==='box')cell[i]=q.material;
+        else if(q.type==='beam'){
+          if(cell[i]===M.AIR&&y<=fy-18)cell[i]=q.material;
+        } else if(q.type==='vein'){
+          const d=((x-(q.x+q.w*0.5))/(q.w*0.5))**2+((y-(q.y+q.h*0.5))/(q.h*0.5))**2;
+          if(d<1&&SOLID_BASE.has(cell[i])&&(seedAt(seed^83,x,y)%100)/100<q.density-d*0.25)cell[i]=q.material;
+        } else if(q.type==='pocket'){
+          // Several natural pockets span multiple chunks without visible seams.
+          const d=((x-q.cx)/q.rx)**2+((y-q.cy)/q.ry)**2;
+          if(d>=1||y<fy+7&&y>=roof-5)continue;
+          cell[i]=d>0.74?q.casing:q.material!=null&&y>q.cy-Math.round(q.ry*0.23)?q.material:M.AIR;
+        }
+      }
+    }
+  }
+}
+
+return { PLANET_WIDTH, PLANET_HEIGHT, PLANET_SURFACE, CHUNK_SIZE, HOME_ID, HOME_WIDTH, HOME_HEIGHT, planetMix, planetChunkKey, sectorIndexAt, planPlanet, generatePlanetChunk };
+})();
+modules["world"] = (() => {
+const { World: LegacyWorld, MAT, TILE, HARDNESS, MATERIAL_NAME } = modules["world-legacy"];
+const { PLANET_WIDTH, PLANET_HEIGHT, PLANET_SURFACE, CHUNK_SIZE, HOME_ID, HOME_WIDTH, HOME_HEIGHT, planetMix, planetChunkKey, sectorIndexAt, planPlanet, generatePlanetChunk } = modules["planet-layout"];
+
+
+const PLANET_SIZE = Object.freeze({width: PLANET_WIDTH, height: PLANET_HEIGHT, surfaceY: PLANET_SURFACE});
+
+const C = CHUNK_SIZE, NC = C*C;
+const M = MAT;
+const SOLID = new Uint8Array([0,1,1,1,1,0,0,0,0,1,1,1,1,1,1,1,1,1]);
+const MOBILE = new Uint8Array([0,0,0,0,1,1,1,1,1,0,0,0,0,0,0,0,0,1]);
+const LIFE = { [M.FIRE]:29, [M.STEAM]:109 };
+const RES = { [M.COPPER]:'copper',[M.SILVER]:'silver',[M.EMBER]:'ember',[M.RELIC]:'relic' };
+const MAX_EDITS = 131072, MAX_SIM_W = 704, MAX_SIM_H = 448;
+const COLORS = [
+  [0,0,0,0],[94,68,62,255],[57,52,64,255],[28,25,34,255],[181,134,92,255],
+  [40,125,148,226],[227,74,50,255],[255,153,69,227],[177,203,217,110],
+  [209,122,79,255],[178,206,222,255],[242,91,74,255],[238,232,162,255],
+  [77,53,91,255],[143,96,65,255],[47,44,53,255],[57,43,62,255],[140,117,135,255],
+];
+const TINT = [
+  [5,-2,-1],[25,13,4],[-9,5,13],[7,3,20],[-5,12,-1],[25,4,-4],
+  [-8,8,21],[1,15,5],[20,-3,4],[9,5,17],[19,14,-1],[2,-2,9],
+];
+const tintable = new Set([M.DIRT,M.ROCK,M.BEDROCK,M.SAND,M.BASALT,M.ASH,M.OBSIDIAN,M.COAL,M.TIMBER]);
+const PAINT = TINT.map(tone=>COLORS.map(([r,g,b,a],m)=>Array.from({length:8},(_,s)=>{
+  const d = (s-2)*5, t = tintable.has(m)?tone:[0,0,0];
+  return [Math.max(0,Math.min(255,r+d+t[0])),Math.max(0,Math.min(255,g+d+t[1])),
+    Math.max(0,Math.min(255,b+d+t[2])),a];
+})));
+const CSS = PAINT.map(p=>p.map(m=>m.map(([r,g,b,a])=>'rgba('+r+','+g+','+b+','+a/255+')')));
+const finite=(a,b)=>Number.isFinite(a)?a:b;
+const clamp=(a,min,max)=>Math.max(min,Math.min(max,a));
+function seedOf(seed) {
+  if(typeof seed==='number'&&Number.isFinite(seed))return planetMix(seed|0);
+  let s=2166136261;
+  for(const ch of String(seed??'ash-planet'))s=Math.imul(s^ch.codePointAt(0),16777619);
+  return planetMix(s);
+}
+function newCanvas(){
+  if(typeof OffscreenCanvas==='function')return new OffscreenCanvas(C,C);
+  if(typeof document!=='undefined' && document.createElement){
+    const cv=document.createElement('canvas');cv.width=cv.height=C;return cv;
+  }
+  return null;
+}
+function intersectsRect(a,b) {
+  return b.x<a.x+a.w && a.x<b.x+b.w && a.y<b.y+b.h && b.y<a.y+a.h;
+}
+function withinRect(x,y,r){
+  return x>=r.x&&y>=r.y&&x<r.x+r.w&&y<r.y+r.h;
+}
+function closestRect(x,y,r,rad){
+  const nx=clamp(x,r.x,r.x+r.w),ny=clamp(y,r.y,r.y+r.h);
+  return (x-nx)**2+(y-ny)**2<=rad**2;
+}
+
+/**
+ * Sparse planetary grid. The original home delegates to LegacyWorld, preserving
+ * all old locations, terrain bits, and 768-wide save indices.
+ * For tiny physics fixtures prefer LegacyWorld or pass width/height explicitly.
+ */
+class World{
+  constructor(seed, options={}){
+    if(options.legacy||options.mode==='legacy'||Number.isFinite(options.width)||Number.isFinite(options.height)){
+      return new LegacyWorld(seed,options);
+    }
+    this.seed=seed??'ash-planet';
+    this._seed=seedOf(this.seed);
+    this.width=PLANET_WIDTH;this.height=PLANET_HEIGHT;
+    this.level=clamp(Math.floor(finite(options.level,0)),0,999);
+    this.surfaceY=PLANET_SURFACE;this.planetSurfaceY=PLANET_SURFACE;
+    this.chunkSize=C;
+    this.chunkLimit=clamp(Math.floor(finite(options.chunkLimit,finite(options.maxChunks,128))),8,512);
+    this.coldLimit=clamp(Math.floor(finite(options.coldLimit,192)),0,512);
+    this._chunks=new Map();
+    this._cold=new Map(); // recently evicted physical changes; never all memory
+    this._mined=new Set();
+    this._mineByChunk=new Map();
+    this._generated=0;this._evicted=0;this._pin=0;this._hot=null;this._tick=0;
+    this._droppedEdits=0;this._sensorStable=new Map();
+    this._legacy=new LegacyWorld(this.seed,{level:this.level});
+    const {atlas,layoutByChunk}=planPlanet(this._seed,this.level,this._legacy);
+    this.atlas=atlas;this.sites=atlas.sites;this.sectors=atlas.sectors;
+    this._layout=layoutByChunk;
+    this._siteById=new Map(this.sites.map(s=>[s.id,s]));
+    this.storyPoints=this.sites.flatMap(s=>s.storySites);
+    this.points=this.sites.flatMap(s=>[s.station,...s.storySites]);
+    this._points=new Map(this.points.map(p=>[p.id,p]));
+    this._rooms=this.sites.flatMap(s=>s.rooms);
+    this.activateSite(options.siteId??HOME_ID)||this.activateSite(HOME_ID);
+  }
+
+  site(id){return this._siteById.get(id)||null;}
+  getSite(id){return this.site(id);}
+  getPoint(id){return this._points.get(id)||null;}
+  getStation(id=this.activeSiteId){return this.site(id)?.station??null;}
+  getZoneAt(x,y){return this.sectors[sectorIndexAt(finite(x,0),finite(y,0))];}
+  getBiomeAt(x,y){return this.getZoneAt(x,y).biome;}
+  siteAt(x,y){return this.sites.find(s=>withinRect(x,y,s.bounds))||null;}
+  getRoomsNear(x,y,radius=180){return this._rooms.filter(r=>closestRect(x,y,r,radius));}
+  getSitesNear(x,y,radius=48){return this.points.filter(p=>(x-p.x)**2+(y-p.y)**2<=radius**2);}
+  activateSite(id){
+    const s=this.site(id);
+    if(!s)return null;
+    this.activeSite=s;this.activeSiteId=s.id;this.localSurfaceY=s.surfaceY;
+    this.spawn=s.spawn;this.shop=s.shop;this.rooms=s.rooms;
+    return s;
+  }
+  debugStats(){
+    return {
+      virtualCells:this.width*this.height,
+      chunkSize:C, residentChunks:this._chunks.size, chunkLimit:this.chunkLimit,
+      coldChunks:this._cold.size, coldLimit:this.coldLimit, generatedChunks:this._generated,
+      evictedChunks:this._evicted, minedCells:this._mined.size, editLimit:MAX_EDITS,
+      droppedEdits:this._droppedEdits,
+      scratchCells:this._sim?.width*this._sim?.height||0,
+    };
+  }
+  get stats(){return this.debugStats();}
+
+  _valid(x,y){return x>=0&&y>=0&&x<this.width&&y<this.height;}
+  _interior(x,y){return x>=3&&y>=0&&x<this.width-3&&y<this.height-4;}
+  _home(x,y){return x<HOME_WIDTH&&y<HOME_HEIGHT;}
+  _idx(x,y){return (y%C)*C+(x%C);}
+
+  _chunk(cx,cy) {
+    const key=planetChunkKey(cx,cy);
+    if(this._hot?.key===key)return this._hot;
+    let q=this._chunks.get(key);
+    if(q){
+      this._chunks.delete(key);this._chunks.set(key,q);
+      this._hot=q;return q;
+    }
+    const a=new Uint8Array(NC),style=new Uint8Array(NC);
+    const sector=sectorIndexAt(cx*C+C/2,cy*C+C/2);
+    generatePlanetChunk(cx,cy,a,style,this._seed,this.level,this.sectors,this._layout.get(key));
+    const initial=a.slice(),life=new Uint8Array(NC);
+    for(let i=0;i<NC;i++)life[i]=LIFE[a[i]]||0;
+    const mined=this._mineByChunk.get(key);
+    if(mined)for(const i of mined)if(Number.isFinite(HARDNESS[a[i]])){a[i]=M.AIR;life[i]=0;}
+    const saved=this._cold.get(key);
+    if(saved) {
+      this._cold.delete(key);
+      for(const s of saved){const i=s>>>12;a[i]=(s>>>7)&31;life[i]=s&127;}
+    }
+    let mobile=0;
+    for(let i=0;i<NC;i++)mobile+=MOBILE[a[i]];
+    q={key,cx,cy,sector,cell:a,style,initial,life,mobile,dirty:true,changed:!!saved,canvas:null};
+    this._generated++;
+    this._chunks.set(key,q);this._hot=q;
+    if(!this._pin)this._evict();
+    return q;
+  }
+  _evict(){
+    while(this._chunks.size>this.chunkLimit){
+      const [key,q]=this._chunks.entries().next().value;
+      this._chunks.delete(key);this._evicted++;
+      if(this._hot===q)this._hot=null;
+      if(!q.changed||!this.coldLimit)continue;
+      const s=[], mined=this._mineByChunk.get(key);
+      for(let i=0;i<NC;i++){
+        const m=q.cell[i], a=q.life[i], before=q.initial[i];
+        if(mined?.has(i)&&m===M.AIR)continue;
+        if(m!==before||a!==(LIFE[before]||0))s.push((i<<12)|(m<<7)|a);
+      }
+      if(!s.length)continue;
+      this._cold.set(key,Uint32Array.from(s));
+      while(this._cold.size>this.coldLimit)this._cold.delete(this._cold.keys().next().value);
+    }
+  }
+  _write(q,i,m,age=LIFE[m]||0){
+    const before=q.cell[i];
+    if(before!==m){
+      q.cell[i]=m;q.dirty=true;q.mobile+=MOBILE[m]-MOBILE[before];q.changed=true;
+    }
+    if(q.life[i]!==age){q.life[i]=age;q.changed=true;}
+  }
+  get(x,y){
+    x=Math.floor(x);y=Math.floor(y);
+    if(!this._valid(x,y))return M.BEDROCK;
+    if(this._home(x,y))return this._legacy.get(x,y);
+    return this._chunk(Math.floor(x/C),Math.floor(y/C)).cell[this._idx(x,y)];
+  }
+  isSolid(x,y){return !!SOLID[this.get(x,y)];}
+  set(x,y,m){
+    x=Math.floor(x);y=Math.floor(y);
+    if(!this._interior(x,y)||!Number.isInteger(m)||m<0||m>M.ASH)return false;
+    if(this._home(x,y))return this._legacy.set(x,y,m);
+    this._write(this._chunk(Math.floor(x/C),Math.floor(y/C)),this._idx(x,y),m);
+    return true;
+  }
+  _remember(x,y,q,i){
+    const gid=y*this.width+x;
+    if(this._mined.has(gid))return 0;
+    if(this._mined.size>=MAX_EDITS){this._droppedEdits++;return 0;}
+    this._mined.add(gid);
+    const key=q?.key??planetChunkKey(Math.floor(x/C),Math.floor(y/C));
+    let set=this._mineByChunk.get(key);
+    if(!set){set=new Set();this._mineByChunk.set(key,set);}
+    set.add(i??this._idx(x,y));
+    return 1;
+  }
+  mine(x,y,power=1){
+    x=Math.floor(x);y=Math.floor(y);
+    if(!this._interior(x,y))return null;
+    if(this._home(x,y))return this._legacy.mine(x,y,power);
+    const q=this._chunk(Math.floor(x/C),Math.floor(y/C)),i=this._idx(x,y),m=q.cell[i];
+    if(!Number.isFinite(HARDNESS[m])||!(power>=HARDNESS[m]))return null;
+    this._write(q,i,M.AIR);this._remember(x,y,q,i);
+    return RES[m]?{material:m,resource:RES[m]}:{material:m};
+  }
+  serializeMined(){
+    return {v:2,home:this._legacy.serializeMined(),cells:Array.from(this._mined).sort((a,b)=>a-b)};
+  }
+  restoreMined(edits){
+    if(Array.isArray(edits))return this._legacy.restoreMined(edits);
+    if(!edits||edits.v!==2)return 0;
+    let restored=this._legacy.restoreMined(edits.home);
+    if(!Array.isArray(edits.cells))return restored;
+    for(let k=0;k<Math.min(edits.cells.length,MAX_EDITS*2)&&this._mined.size<MAX_EDITS;k++){
+      const i=edits.cells[k];
+      if(!Number.isSafeInteger(i)||i<0||i>=this.width*this.height)continue;
+      const y=Math.floor(i/this.width), x=i%this.width;
+      if(!this._interior(x,y)||this._home(x,y)||this._mined.has(i))continue;
+      const key=planetChunkKey(Math.floor(x/C),Math.floor(y/C)), q=this._chunks.get(key);
+      const cell=this._idx(x,y);
+      restored+=this._remember(x,y,q,cell);
+      if(q&&Number.isFinite(HARDNESS[q.cell[cell]]))this._write(q,cell,M.AIR);
+    }
+    return restored;
+  }
+  openGate(id){
+    const p=this.getPoint(id),r=p?.gateRect;
+    if(!r)return false;
+    for(let y=r.y;y<r.y+r.h;y++)for(let x=r.x;x<r.x+r.w;x++)this.mine(x,y,99);
+    return true;
+  }
+  readSensor(id){
+    const p=this.getPoint(id),r=p?.sensorRect;
+    if(!r||!p.sensor)return null;
+    let count=0;
+    for(let y=r.y;y<r.y+r.h;y++)for(let x=r.x;x<r.x+r.w;x++)if(this.get(x,y)===p.sensor.material)count++;
+    const spec=p.sensor, raw=(spec.min==null||count>=spec.min)&&(spec.max==null||count<=spec.max);
+    return {count,ready:raw,stableSteps:this._sensorStable.get(p.id)||0};
+  }
+
+  _parts(x0,y0,x1,y1){
+    const parts=[];
+    for(let cy=Math.floor(y0/C);cy<=Math.floor((y1-1)/C);cy++){
+      for(let cx=Math.floor(x0/C);cx<=Math.floor((x1-1)/C);cx++){
+        const bx=cx*C,by=cy*C;
+        const left=Math.max(x0,bx),top=Math.max(y0,by),right=Math.min(x1,bx+C),bottom=Math.min(y1,by+C);
+        if(right<=HOME_WIDTH&&bottom<=HOME_HEIGHT)continue;
+        parts.push({q:this._chunk(cx,cy),bx,by,left,top,right,bottom});
+      }
+    }
+    return parts;
+  }
+  _scratch(w,h){
+    const W=w+7,H=h+4,N=W*H;
+    let a=this._sim;
+    if(!a||a.width!==W||a.height!==H){
+      // Run the original verified per-cell simulation on a small composite
+      // window. Distant chunks are not scanned and seams have no fake walls.
+      a=Object.create(LegacyWorld.prototype);
+      Object.assign(a,{width:W,height:H,_cells:new Uint8Array(N),_life:new Uint8Array(N),
+        _seen:new Uint32Array(N),_activeRows:new Uint16Array(H),_chunkW:Math.ceil(W/48),
+        _dirty:new Uint8Array(Math.ceil(W/48)*Math.ceil(H/48))});
+      this._sim=a;
+    }
+    a._cells.fill(M.BEDROCK);a._life.fill(0);a._activeRows.fill(0);
+    return a;
+  }
+  step(area={}){
+    const x=finite(area.x,this.spawn.x-110),y=finite(area.y,this.spawn.y-90);
+    const w=Math.min(MAX_SIM_W,finite(area.w,320)),h=Math.min(MAX_SIM_H,finite(area.h,210));
+    const x0=Math.max(0,Math.floor(x)),y0=Math.max(0,Math.floor(y));
+    const x1=Math.min(this.width,Math.ceil(x+w)),y1=Math.min(this.height,Math.ceil(y+h));
+    if(x1<=x0||y1<=y0)return [];
+    if(x0<HOME_WIDTH&&y0<HOME_HEIGHT){
+      this._legacy.step({x:x0,y:y0,w:Math.min(x1,HOME_WIDTH)-x0,h:Math.min(y1,HOME_HEIGHT)-y0});
+      if(x1<=HOME_WIDTH&&y1<=HOME_HEIGHT)return [];
+    }
+    this._pin++;
+    const events=[];
+    try{
+      const parts=this._parts(x0,y0,x1,y1);
+      if(!parts.some(p=>p.q.mobile))return events;
+      const a=this._scratch(x1-x0,y1-y0);
+      const W=a.width,N=a._cells;
+      for(const p of parts) {
+        const {q,bx,by,left,top,right,bottom}=p;
+        for(let ry=top;ry<bottom;ry++){
+          const lx=ry<HOME_HEIGHT?Math.max(left,HOME_WIDTH):left;
+          if(lx>=right)continue;
+          const from=(ry-by)*C+lx-bx,to=(ry-y0)*W+lx-x0+3;
+          N.set(q.cell.subarray(from,from+right-lx),to);
+          if(q.mobile){
+            a._life.set(q.life.subarray(from,from+right-lx),to);
+            let tally=0;
+            for(let i=from;i<from+right-lx;i++)tally+=MOBILE[q.cell[i]];
+            a._activeRows[ry-y0]+=tally;
+          }
+        }
+      }
+      a._seed=planetMix(this._seed ^ Math.imul(x0,91771) ^ Math.imul(y0,66973));
+      a._tick=this._tick; a.surfaceY=PLANET_SURFACE-y0;
+      a.step({x:3,y:0,w:x1-x0,h:y1-y0});
+      this._tick=a._tick;
+      for(const p of parts) {
+        const {q,bx,by,left,top,right,bottom}=p;
+        for(let ry=top;ry<bottom;ry++){
+          const lx=ry<HOME_HEIGHT?Math.max(left,HOME_WIDTH):left;
+          if(lx>=right)continue;
+          let from=(ry-y0)*W+lx-x0+3,to=(ry-by)*C+lx-bx;
+          const end=from+right-lx;
+          for(;from<end;from++,to++){
+            const m=N[from],age=a._life[from];
+            if(m!==q.cell[to]||age!==q.life[to])this._write(q,to,m,age);
+          }
+        }
+      }
+      for(const p of this.storyPoints){
+        if(!p.sensorRect||!intersectsRect(p.sensorRect,{x:x0,y:y0,w:x1-x0,h:y1-y0}))continue;
+        const data=this.readSensor(p.id),prev=this._sensorStable.get(p.id)||0;
+        const n=data.ready?Math.min(255,prev+1):0;
+        this._sensorStable.set(p.id,n);
+        if(n===12)events.push({type:'sensor_ready',id:p.id,siteId:p.siteId,count:data.count});
+      }
+    }finally{
+      this._pin--;
+      if(!this._pin)this._evict();
+    }
+    return events;
+  }
+
+  _shade(q,i){
+    const m=q.cell[i];
+    const v=q.style[i];
+    if(i<C)return v;
+    const t=q.cell[i-C];
+    if(m===M.WATER&&t!==m)return Math.min(7,v+3);
+    if(m===M.LAVA&&t!==m)return Math.min(7,v+2);
+    if(SOLID[m]&&!SOLID[t])return Math.min(7,v+1);
+    return v;
+  }
+  _renderChunk(q){
+    if(!q.canvas){
+      const cv=newCanvas(),ctx=cv?.getContext('2d',{alpha:true});
+      if(!ctx)return null;
+      q.canvas={cv,ctx,pixels:ctx.createImageData(C,C)};
+    }
+    if(!q.dirty)return q.canvas.cv;
+    const {cv,ctx,pixels}=q.canvas,codes=PAINT[q.sector],data=pixels.data;
+    for(let i=0;i<NC;i++){
+      const m=q.cell[i],p=i*4;
+      if(m===M.AIR){data[p]=data[p+1]=data[p+2]=data[p+3]=0;continue;}
+      const value=codes[m][this._shade(q,i)];
+      data[p]=value[0];data[p+1]=value[1];data[p+2]=value[2];data[p+3]=value[3];
+    }
+    ctx.putImageData(pixels,0,0);q.dirty=false;return cv;
+  }
+  draw(ctx,area={}){
+    const vx=Math.floor(finite(area.x,0)),vy=Math.floor(finite(area.y,0));
+    // A malformed atlas-sized render rectangle cannot pin the whole planet.
+    const W=clamp(finite(area.w,ctx.canvas?.width??320),0,2048);
+    const H=clamp(finite(area.h,ctx.canvas?.height??210),0,1200);
+    const x0=Math.max(0,vx),y0=Math.max(0,vy),x1=Math.min(this.width,vx+Math.ceil(W)),y1=Math.min(this.height,vy+Math.ceil(H));
+    if(x1<=x0||y1<=y0)return;
+    if(x0<HOME_WIDTH&&y0<HOME_HEIGHT)this._legacy.draw(ctx,{x:vx,y:vy,w:W,h:H});
+    if(x1<=HOME_WIDTH&&y1<=HOME_HEIGHT)return;
+    const raster=typeof ctx.drawImage==='function'&&(typeof OffscreenCanvas==='function'||typeof document!=='undefined');
+    this._pin++;
+    try {
+      const parts=this._parts(x0,y0,x1,y1);
+      if(!raster)ctx.save?.();
+      for(const p of parts){
+        const {q,bx,by,left,top,right,bottom}=p;
+        const cv=raster?this._renderChunk(q):null;
+        if(cv){
+          ctx.drawImage(cv,left-bx,top-by,right-left,bottom-top,left-vx,top-vy,right-left,bottom-top);
+        }else if(typeof ctx.fillRect==='function'){
+          const colors=CSS[q.sector];
+          for(let ry=top;ry<bottom;ry++)for(let rx=left;rx<right;rx++){
+            const i=(ry-by)*C+rx-bx,m=q.cell[i];
+            if(m===M.AIR)continue;
+            ctx.fillStyle=colors[m][this._shade(q,i)];ctx.fillRect(rx-vx,ry-vy,1,1);
+          }
+        }
+      }
+      if(!raster)ctx.restore?.();
+    }finally{
+      this._pin--;
+      if(!this._pin)this._evict();
+    }
+  }
+}
+
+return { PLANET_SIZE, World, LegacyWorld, MAT, TILE, HARDNESS, MATERIAL_NAME };
+})();
+modules["engine"] = (() => {
+const { MAT } = modules["world"];
 
 const W = 8, H = 12;
 const EPS = 0.001;
@@ -668,6 +1375,9 @@ class Engine {
     this.enemies = [];
     this.particles = [];
     this.roomsSeen = new Set();
+    this._roomEnemies = new Map();
+    this._localRooms = [];
+    this._roomBucket = "";
     this.tick = 0;
     this.time = 0;
     this.fxSeed = 0x3bc2bded;
@@ -678,7 +1388,6 @@ class Engine {
     this.drillTarget = null;
     this.drillClock = 0;
     this.respawn();
-    this._populateRooms();
   }
 
   // Player and camera coordinates are logical pixels. Each terrain cell is 1×1.
@@ -804,6 +1513,22 @@ class Engine {
     p.dead = false;
     this.pulseRemaining = 0;
     this.pulseDuration = 0;
+    this._syncRooms(true);
+    return p;
+  }
+
+  enterSite(stats = {}) {
+    // World.activateSite changes the respawn/shop anchor. Keep the player and
+    // the room histories alive across transport, but discard transient effects.
+    const p = this.player;
+    if (p.dead) return this.respawn(stats);
+    const maxHp = Math.max(1, finite(stats.maxHp, p.maxHp));
+    p.hp = clamp(p.hp + maxHp - p.maxHp, 1, maxHp);
+    p.maxHp = maxHp;
+    this._positionAtStation();
+    p.invulnerable = Math.max(p.invulnerable, 0.4);
+    p.hurtFlash = 0;
+    this._syncRooms(true);
     return p;
   }
 
@@ -811,18 +1536,80 @@ class Engine {
     const p = this.player;
     if (p.dead) return false;
     this._positionAtStation();
+    this._syncRooms(true);
     p.hurtFlash = 0;
     p.invulnerable = Math.max(p.invulnerable, 0.35);
     this._burst(p.x + p.w / 2, p.y + p.h / 2, "#c1f8f2", 15, 30, 4);
     return true;
   }
 
-  _populateRooms() {
-    // Later shafts get tougher, but never turn enemies into damage sponges.
+  _zone(x, y) {
+    return this.world.siteAt?.(x, y)?.id ?? this.world.getZoneAt?.(x, y)?.id ??
+      this.world.activeSiteId ?? undefined;
+  }
+
+  _syncRooms(force = false) {
+    const p = this.player;
+    const x = p.x + p.w / 2, y = p.y + p.h / 2;
+    const bucket = Math.floor(x / 48) + ":" + Math.floor(y / 48);
+    if (!force && bucket === this._roomBucket) return;
+    this._roomBucket = bucket;
+    this._localRooms = this.world.getRoomsNear?.(x, y, 195) || this.world.rooms || [];
+    this._populateRooms(this._localRooms);
+    this.enemies = this._localRooms.flatMap((room) => this._roomEnemies.get(room.id) || []);
+  }
+
+  getNearbyStorySite(allowed) {
+    const p = this.player;
+    if (p.dead) return null;
+    const ids = Array.isArray(allowed) ? allowed : allowed?.sites || (allowed?.site ? [allowed.site] : []);
+    if (!ids.length) return null;
+    const x = p.x + p.w / 2, y = p.y + p.h / 2;
+    let best = null, distance = Infinity;
+    for (const point of this.world.getSitesNear?.(x, y, 40) || []) {
+      if (point.type !== "storyPoint" || !ids.includes(point.id)) continue;
+      if (allowed?.zone && allowed.zone !== "*" && point.siteId !== allowed.zone) continue;
+      const d = Math.hypot(point.x - x, point.y - y);
+      if (d > clamp(finite(point.radius, 16), 10, 27) || d >= distance) continue;
+      if (!this._lineClear(x, y, point.x, point.y)) continue;
+      best = point;
+      distance = d;
+    }
+    return best;
+  }
+
+  interact(request) {
+    const point = this.getNearbyStorySite(request);
+    if (!point) return null;
+    const type = request?.event || "interaction";
+    const sensorId = request?.sensor === true ? point.id : request?.sensor;
+    let sensorReady;
+    if (sensorId) {
+      const reading = this.world.readSensor?.(sensorId);
+      sensorReady = Boolean(reading?.ready && (reading.stableSteps == null || reading.stableSteps >= 12));
+      if (!sensorReady) {
+        const signal = reading ? " Сигнал датчика: " + reading.count + "." : "";
+        return { ok: false, message: "Узел ещё не подтвердил результат." + signal };
+      }
+    }
+    return { type, zone: point.siteId || this._zone(point.x, point.y), id: point.id, site: point.id,
+      kind: request?.kind, item: request?.item, sensorReady };
+  }
+
+  _populateRooms(rooms) {
+    // Only prepare encounters near the current simulation view, not the planet.
     const difficulty = Math.log2(1 + clamp(finite(this.world.level, 0), 0, 999));
-    for (const [roomIndex, room] of (this.world.rooms || []).entries()) {
+    for (const [roomIndex, room] of rooms.entries()) {
+      if (this._roomEnemies.has(room.id)) continue;
+      const locals = [];
+      this._roomEnemies.set(room.id, locals);
       const biome = room.biome || ROOM_BIOME[room.id];
-      const roster = ROOM_ROSTERS[biome] || ["crawler", "wisp"];
+      const zone = room.siteId || room.zone || this._zone(room.spawnX, room.spawnY);
+      const planetRoom = Boolean(room.siteId);
+      const deepRoom = planetRoom && room.id.endsWith("-deep");
+      const roster = [...(ROOM_ROSTERS[biome] || ["crawler", "wisp"])];
+      if (deepRoom && zone !== "lift-town" && !roster.includes("brute")) roster.push("brute");
+      const bossIndex = deepRoom ? roster.indexOf("brute") : -1;
       for (const [i, kind] of roster.entries()) {
         const spec = ENEMIES[kind];
         const phase = (1 + i * 1.37 + roomIndex * 0.73) % TAU;
@@ -847,7 +1634,7 @@ class Engine {
                 if (this._collides(body, x, y)) continue;
                 if (kind !== "wisp" && !this.world.isSolid(x + spec.w * 0.5, y + spec.h)) continue;
                 Object.assign(body, { x, y });
-                if (this.enemies.some((other) => overlap(body, other))) continue;
+                if (locals.some((other) => overlap(body, other))) continue;
                 const fluid = this._liquids(body);
                 if (fluid.lava || fluid.fire) continue;
                 found = true;
@@ -858,8 +1645,11 @@ class Engine {
           }
         }
         if (!found) continue;
-        this.enemies.push({
-          ...body, homeX: body.x, homeY: body.y, vx: 0, vy: 0, room: room.id,
+        const storyBoss = i === bossIndex;
+        locals.push({
+          ...body, homeX: body.x, homeY: body.y, vx: 0, vy: 0, room: room.id, zone,
+          enemyId: room.id + (storyBoss ? ":sentinel" : ":" + i), storyBoss,
+          biome: this.world.site?.(zone)?.biome || biome,
           facing: i % 2 === 0 ? -1 : 1, grounded: false,
           phase, state: "roam", timer: 0, ready: 0.6 + i * 0.32, windup: 0,
           maxHp: body.hp, stun: 0, flash: 0, bar: 0, knockX: 0, dead: false,
@@ -937,13 +1727,14 @@ class Engine {
     }
   }
 
-  _stepPlayer(dt, input, move, fluid) {
+  _stepPlayer(dt, input, move, fluid, stats) {
     const p = this.player;
     const wasGrounded = p.grounded;
     p.inWater = fluid.water > 2;
     p.inLava = fluid.lava > 2;
     const swimming = p.inWater || p.inLava;
-    const speed = swimming ? (p.inLava ? 38 : 52) : p.drilling ? 68 : 86;
+    const speed = (swimming ? (p.inLava ? 38 : 52) : p.drilling ? 68 : 86) *
+      clamp(finite(stats.carrySpeed, 1), 0.45, 1);
     const accel = swimming ? 410 : move ? (p.grounded ? 950 : 575) : (p.grounded ? 1020 : 375);
     p.vx = toward(p.vx, move * speed, accel * dt * (p.hurtFlash > 0.10 ? 0.34 : 1));
     p.coyote = p.grounded ? 0.10 : Math.max(0, p.coyote - dt);
@@ -984,6 +1775,28 @@ class Engine {
     return true;
   }
 
+  _ensurePulseTarget(stats) {
+    // A player may clear a district before its pulse objective. Its sentinel
+    // can reappear at home after a pause; stable identity blocks duplicate rewards.
+    const zone = stats.pulseQuestZone;
+    if (!zone || this.tick % 60 !== 0) return;
+    const locals = this.enemies.filter((e) => e.zone === zone);
+    if (!locals.length || locals.some((e) => !e.dead)) return;
+    const p = this.player;
+    for (const e of locals) {
+      if (Math.hypot(p.x - e.homeX, p.y - e.homeY) < 23 || this._collides(e, e.homeX, e.homeY)) continue;
+      Object.assign(e, { x: e.homeX, y: e.homeY, hp: e.maxHp, dead: false, vx: 0, vy: 0,
+        state: "roam", timer: 0, ready: 0.6, windup: 0, stun: 0, flash: 0, knockX: 0, bar: 0 });
+      this._burst(e.x + e.w / 2, e.y + e.h / 2, e.color, 8, 32, 12);
+      break;
+    }
+  }
+
+  _enemyEvent(type, enemy) {
+    return { type, kind: enemy.kind, role: enemy.storyBoss ? "sentinel" : enemy.kind,
+      zone: enemy.zone, site: enemy.room, id: enemy.enemyId, enemyId: enemy.enemyId };
+  }
+
   _strike(enemy, amount, knock, stun, events) {
     if (enemy.dead) return;
     enemy.hp = Math.max(0, enemy.hp - amount);
@@ -997,7 +1810,7 @@ class Engine {
       this._burst(x, y, enemy.color, 16, 68, 22);
       this._burst(x, y, "#fff0d7", 5, 45, 38);
       this.shake = Math.max(this.shake, 1.5);
-      events.push({ type: "enemy_defeated", kind: enemy.kind });
+      events.push(this._enemyEvent("enemy_defeated", enemy));
     } else {
       this._burst(x, y, enemy.color, 5, 45, 16);
     }
@@ -1042,7 +1855,9 @@ class Engine {
         mined.set(key, true);
         if (result.resource) {
           available--;
-          resources.set(result.resource, (resources.get(result.resource) || 0) + 1);
+          const ready = resources.get(result.resource);
+          if (ready) ready.count++;
+          else resources.set(result.resource, { count: 1, token: String(this.world.seed ?? "").slice(0, 64) + ":" + wx + ":" + wy });
         }
         if (chips < 12 && (this._rand() < 0.22 || result.resource)) {
           this._burst(wx + 0.5, wy + 0.5, CHIP_COLORS.get(result.material) || "#b7a6a4", 2, 44, 11);
@@ -1050,7 +1865,8 @@ class Engine {
         }
       }
     }
-    for (const [id, count] of resources) events.push({ type: "resource", id, count });
+    const zone = this._zone(x, y);
+    for (const [id, resource] of resources) events.push({ type: "resource", id, kind: id, zone, ...resource });
     this.drillTarget = first;
     if (first && first.blocked) {
       const tint = first.reason === "bag" ? "#ffe3a0" : "#ffd18b";
@@ -1087,6 +1903,7 @@ class Engine {
       const ex = e.x + e.w / 2, ey = e.y + e.h / 2;
       const dist = Math.hypot(ex - x, ey - y);
       if (dist > radius + e.w / 4 || !this._lineClear(x, y, ex, ey)) continue;
+      events.push(this._enemyEvent("pulse_hit", e));
       this._strike(e, 2 + level, Math.sign(ex - x) * (72 + level * 9), 0.28 + level * 0.12, events);
       e.state = "recover"; e.timer = 0.55; e.windup = 0;
     }
@@ -1212,6 +2029,8 @@ class Engine {
     this.pulseRemaining = Math.max(0, this.pulseRemaining - dt);
     this.drillClock = Math.max(0, this.drillClock - dt);
     this._unbury(p);
+    this._syncRooms();
+    this._ensurePulseTarget(stats);
     const move = clamp(finite(input.move, 0), -1, 1);
     if (move) p.facing = Math.sign(move);
     p.drilling = Boolean(input.drill);
@@ -1222,12 +2041,13 @@ class Engine {
     } else if (!p.drilling) this.drillTarget = null;
     if (input.pulsePressed) this._firePulse(stats, events);
     const fluid = this._liquids(p);
-    this._stepPlayer(dt, input, move, fluid);
+    this._stepPlayer(dt, input, move, fluid, stats);
     const cx = p.x + p.w / 2, cy = p.y + p.h / 2;
-    for (const room of this.world.rooms || []) {
+    for (const room of this._localRooms) {
       if (!this.roomsSeen.has(room.id) && cx >= room.x && cx < room.x + room.w && cy >= room.y && cy < room.y + room.h) {
         this.roomsSeen.add(room.id);
-        events.push({ type: "room", id: room.id });
+        events.push({ type: "room", id: room.id, site: room.id,
+          zone: room.siteId || room.zone || this._zone(cx, cy), kind: room.biome });
       }
     }
     const after = this._liquids(p);
@@ -1318,11 +2138,751 @@ class Engine {
 
 return { Engine };
 })();
-modules.campaign = (() => {
+modules["dossier-data"] = (() => {
+// Cards are listed in solution order. The player sees them shuffled.
+// Clues are intentionally not listed in solution order; every case has one solution.
+
+const card = (id, label) => ({ id, label });
+const clue = (before, after, text) => ({ before, after, text });
+
+const DOSSIERS = {
+  'town-board': {
+    title: 'Доска и чистый список',
+    intro: 'Собери события от первого предупреждения до первого оттиска. У Иды восемь клочков: не спутай старую доску с выданной после обвала бумагой.',
+    cards: [
+      card('warning', 'Мира подала заявку о тяге'),
+      card('whistle', 'Оррик закрепил ремешок свистка'),
+      card('token', 'Жетон Миры занял нижнюю строку'),
+      card('cage', 'Клеть увезла бригаду вниз'),
+      card('alarm', 'На подъёмнике подняли тревогу'),
+      card('scrape', 'Нижнюю строку сошлифовали'),
+      card('blank', 'Дежурный показал чистый список'),
+      card('print', 'Графит проявил бороздки под краской'),
+    ],
+    clues: [
+      clue('scrape','blank','На доске уже блестела свежая полоса, когда дежурный протянул пустую бумагу.'),
+      clue('token','cage','Клеть не отправили, пока Мира не вставила жетон.'),
+      clue('warning','whistle','Заявку о ветре зарегистрировали накануне. Ремешок Оррик затягивал ей уже перед утренним спуском.'),
+      clue('cage','alarm','Сигнальщик дождался возвращения пустой клети и поднял тревогу; к тому моменту бригада уже ушла вниз.'),
+      clue('blank','print','Чистый список показывали в день аварии. Оттиск с бороздок Оррик снимает только теперь.'),
+      clue('alarm','scrape','Когда зазвенел тревожный колокол, имя ещё было на доске. Свежие следы напильника увидели потом.'),
+      clue('whistle','token','Свисток висел у Миры на новом ремешке, когда она отмечалась у проходной.'),
+      clue('warning','alarm','Жалобу о тяге успели закрыть ещё до аварийного гудка.'),
+    ],
+  },
+
+  'echo-reel': {
+    title: 'Катушка, эхо и пауза',
+    intro: 'Отдели запись от её поздней копии. Дальняя стена повторяет удар, но не умеет отвечать или вызвать помощь.',
+    cards: [
+      card('check','Дежурный проверил чистый канал'),
+      card('pressure','В эфир попало предупреждение о давлении'),
+      card('impact','Катушка записала удар завала'),
+      card('hold','Тарен вызвал шестой штрек'),
+      card('answer','Из-под шума пришли два коротких'),
+      card('docks','Диспетчер вызвал грузовой причал'),
+      card('cut','Из служебной сводки убрали послезавальный отрезок'),
+      card('echo','Оррик отделил живой ответ от эха'),
+    ],
+    clues: [
+      clue('answer','docks','Два коротких оставили слышимый промежуток; затем Тарен перевёл связь на причал.'),
+      clue('cut','echo','Отрезок отсутствовал в старой сводке. Теперь Оррик сравнивает три точки на месте, а не её монтаж.'),
+      clue('check','pressure','У контрольного вызова ровный фон. Предупреждение записано дальше на той же стороне ленты.'),
+      clue('impact','hold','Реплика «держитесь» прошла поверх затухавшего грохота, а не предупредила о нём.'),
+      clue('docks','cut','Вызов на причал приняли в ту смену. Сводку склеили потом, без отметки этого вызова.'),
+      clue('hold','answer','Тарен выдержал паузу после вызова шестого. Из забоя ответили двумя ударами.'),
+      clue('pressure','impact','Предупреждение ещё успели повторить; длинный удар оборвал следующую реплику.'),
+      clue('impact','answer','Пауза и ответ слышны после удара, поэтому их не объяснить первичным шумом.'),
+    ],
+  },
+
+  'frost-ledger': {
+    title: 'Список без графы возврата',
+    intro: 'Восстанови путь книги до того, как нашёлся опечатанный ящик. Выдача жетона, уход под землю и возвращение не ставились одним штампом.',
+    cards: [
+      card('issue','Шести работникам выдали жетоны'),
+      card('sign','Мира расписалась в основной графе'),
+      card('send','Под штампом отправили бригаду вниз'),
+      card('mark','В журнал внесли отметку об аварии'),
+      card('annex','Графу возврата вынесли в приложение'),
+      card('seal','Книгу и приложение опечатали'),
+      card('shelf','Ящик поставили на холодную полку'),
+      card('refusal','Семье вернули заявление без отметки'),
+      card('check','Оррик сверил уцелевшую печать'),
+    ],
+    clues: [
+      clue('annex','seal','Номер приложения чернилами повторили на бирке. Значит, к упаковке приложение уже было готово.'),
+      clue('seal','shelf','В описи склада записали номер с печати, не номер незапечатанного листа.'),
+      clue('refusal','check','Оррик принёс на склад старый отказ семье; сверка печати ещё только предстояла.'),
+      clue('issue','sign','В своей строке Мира переписала номер уже полученного жетона.'),
+      clue('mark','annex','Аварийный красный штемпель виден на корешке. Приписку о переносе возврата добавили на его свободном краю.'),
+      clue('sign','send','Бригадирам запрещали ставить штамп отправки без заполненных подписей. Строка Миры под штампом.'),
+      clue('shelf','refusal','В ответе семье указали, что книга уже находится на холодном хранении и в контору её не выдадут.'),
+      clue('send','mark','Отправка осталась в основной графе; аварийная пометка идёт отдельной строкой позже.'),
+      clue('mark','refusal','Семья пришла после аварии, а не за разрешением перед сменой.'),
+    ],
+  },
+
+  'docks-testimony': {
+    title: 'Два поступка Тарена',
+    intro: 'Поставь рядом спасение и ложную сводку. Порядок нужен, чтобы одно действие не превратилось в оправдание другого.',
+    cards: [
+      card('signal','Тарен услышал живой ответ из штрека'),
+      card('call','Тарен вызвал грузовой причал'),
+      card('barge','Баржа приняла вышедших горняков'),
+      card('cargo','Грузовой лист получил отметку приёмки'),
+      card('lie','Тарен подписал переписанную сводку'),
+      card('gate','Тарен передал Оррику лампу у ворот'),
+      card('query','Оррик назвал номер катушки на причале'),
+      card('confession','Тарен согласился записать оба поступка'),
+    ],
+    clues: [
+      clue('gate','query','Лампу без стекла Оррик помнит с ночи аварии; номер катушки он узнал намного позже.'),
+      clue('barge','cargo','Отметку ставили уже на принятую баржей группу, не на ожидающих у воды.'),
+      clue('signal','call','Вызов на причал был ответом на услышанные два коротких, а не плановой проверкой связи.'),
+      clue('lie','gate','Тарен вышел к воротам с лампой, когда в конторе уже лежала подписанная им сводка.'),
+      clue('query','confession','После номера катушки Тарен понял, что слышали паузу и ответ. Он согласился назвать и спасение, и ложь.'),
+      clue('cargo','lie','Диспетчер вернулся подписывать новую сводку только с отметкой о приёмке у себя на руках.'),
+      clue('call','barge','Баржа вывезла людей по вызову Тарена, не случайным рейсом.'),
+      clue('signal','lie','О живом ответе Тарен знал ещё до того, как подписал отсутствие связи.'),
+    ],
+  },
+
+  'ring-index': {
+    title: 'Три регистра',
+    intro: 'Отметки снаружи архива фиксируют очередность, но не открывают оригиналы. Найди, где должен появиться журнал исправлений.',
+    cards: [
+      card('request','Мира подала письменное предупреждение'),
+      card('external','Внешний реестр присвоил ему номер'),
+      card('pressure','Барабан отметил рост давления'),
+      card('key','Именным ключом удержали ручной режим'),
+      card('barge','На причале заверили приём людей'),
+      card('report','Компания выпустила отчёт без имён'),
+      card('revision','Регистратор внёс исправления в закрытую опись'),
+      card('compare','Ниса получила три независимые отметки'),
+    ],
+    clues: [
+      clue('pressure','key','След давления начинается ещё под автоматикой. Именной оттиск появляется на поздней полосе ручного режима.'),
+      clue('report','revision','В закрытой описи поправку оформили как изменение к уже выпущенному отчёту, а не как его черновик.'),
+      clue('external','pressure','У номера заявки есть дата до смены. Барабан отмечает уже ту смену, когда началась авария.'),
+      clue('barge','report','Грузовой лист уже был принят, когда компания разослала свой отчёт.'),
+      clue('revision','compare','Ниса сравнила метки только теперь. Среди них уже был номер журнала, куда попала правка.'),
+      clue('request','external','Внешний номер появился на копии поданной Мирой заявки; намного раньше там был только её почерк.'),
+      clue('key','barge','После ручного удержания стало невозможно выйти обычным подъёмником. Приёмку спасшихся у баржи записали позднее.'),
+      clue('external','revision','Исправленная опись не могла появиться раньше входящего номера, на который она ссылалась.'),
+    ],
+  },
+
+  'spire-lodge': {
+    title: 'Мандат, а не тишина',
+    intro: 'Собери, что община сделала до объявления готовности. Подпись о выкупе ещё не поставлена; её нельзя подменять подготовкой бумаг.',
+    cards: [
+      card('copies','Сверенные отметки поступили из кольца'),
+      card('families','Семьи сформулировали условие личного доступа'),
+      card('offer','Варн предложил отдать одну запись втайне'),
+      card('refuse','Оррик отказался от частного обмена'),
+      card('conditions','Ниса зафиксировала публичные условия'),
+      card('vote','Общины подтвердили условия голосом'),
+      card('seal','Пакет с мандатом запечатали'),
+      card('counter','Оррик принёс мандат к открытому посту'),
+    ],
+    clues: [
+      clue('refuse','conditions','Ниса вписала публичные условия после того, как Оррик отверг закрытую уступку.'),
+      clue('vote','seal','Печать удостоверяет уже собранные голоса, а не обещание проголосовать потом.'),
+      clue('families','offer','Варн сулил одну запись после того, как семьи потребовали доступ к своим листам.'),
+      clue('seal','counter','Мандат пришёл к открытому посту в уже запечатанном пакете.'),
+      clue('copies','families','Семьи смогли согласовать условие о личных листах, когда узнали из сверки, что оригиналы сохранились.'),
+      clue('conditions','vote','Общины голосовали за уже записанные условия, включая независимое разбирательство.'),
+      clue('offer','refuse','Нельзя отказать в закрытой уступке, пока Варн не предложил обменять огласку на одну запись.'),
+      clue('families','vote','Право семей названо в самом вопросе голосования, значит, сформулировано раньше.'),
+    ],
+  },
+};
+
+return { DOSSIERS };
+})();
+modules["investigation"] = (() => {
+const { DOSSIERS } = modules["dossier-data"];
+
+// Each investigation is deterministic, actively solved, and has no time gate.
+// The panel proof is checked against the immutable case definition in Campaign.
+const CIRCUITS = Object.freeze({
+  'steppe-seal': { size:5, seed:0x47a135, title:'Питание держателя пломбы', intro:'Пломба удерживается электромагнитом. Поверни контакты, пока от лампы слева сверху не загорится вся сеть. Ни одна жила не должна уходить за край.' },
+  'cistern-drain': { size:5, seed:0x25ff34, title:'Обходной контур слива', intro:'Сначала восстанови разводку питания клапанов. Когда все узлы соединятся без обрыва, схема откроет реальный слив в цистерне.' },
+  'root-coolant': { size:6, seed:0x83dd92, title:'Обратный контур охлаждения', intro:'Насос в углу питает сеть на обеих ветках. Соедини каждую секцию, не оставляя разомкнутых клемм; затем датчик у разлома проверит результат.' },
+  'ridge-tape': { size:6, seed:0xa03cc1, title:'Ключевой регистр гряды', intro:'Сними копию, не подавая ток на пустые контакты. Коммутация должна связать все ячейки с контрольной лампой.' },
+  'six-whistle': { size:6, seed:0xf976eb, title:'Спасательная линия шестого штрека', intro:'Ручка кассеты погасла после обвала. Восстанови все ветви резервной линии. Лампа с тёплой рамкой — источник.' },
+});
+const DIRECTIONS = [{dx:0,dy:-1,bit:1,opposite:4},{dx:1,dy:0,bit:2,opposite:8},
+  {dx:0,dy:1,bit:4,opposite:1},{dx:-1,dy:0,bit:8,opposite:2}];
+const inBounds = (x,y,size) => x >= 0 && y >= 0 && x < size && y < size;
+
+function rng(seed) {
+  let state = seed >>> 0 || 1;
+  return n => {
+    state ^= state << 13; state ^= state >>> 17; state ^= state << 5;
+    return (state >>> 0) % n;
+  };
+}
+function stringSeed(s) {
+  let n = 2166136261;
+  for (const c of s) n = Math.imul(n ^ c.charCodeAt(0), 0x01000193);
+  return n >>> 0;
+}
+
+function rotateMask(mask, turns) {
+  const n = turns & 3;
+  return ((mask << n) | (mask >>> (4 - n))) & 15;
+}
+
+const completedMasks = new Map();
+function makeCircuit(id, config) {
+  if (completedMasks.has(id)) return completedMasks.get(id);
+  const { size, seed } = config, random = rng(seed);
+  const n = size * size;
+  const masks = Array(n).fill(0), touched = Array(n).fill(false), frontier = [];
+  function visit(index) {
+    touched[index] = true;
+    const x = index % size, y = Math.floor(index / size);
+    for (const direction of DIRECTIONS) {
+      const xx = x + direction.dx, yy = y + direction.dy;
+      if (!inBounds(xx, yy, size)) continue;
+      const next = yy * size + xx;
+      if (!touched[next]) frontier.push({ next, index, direction });
+    }
+  }
+  visit(0);
+  while (frontier.length) {
+    const i = random(frontier.length), edge = frontier[i];
+    frontier[i] = frontier[frontier.length - 1];
+    frontier.pop();
+    if (touched[edge.next]) continue;
+    masks[edge.index] |= edge.direction.bit;
+    masks[edge.next] |= edge.direction.opposite;
+    visit(edge.next);
+  }
+  const frozen = Object.freeze(masks);
+  completedMasks.set(id, frozen);
+  return frozen;
+}
+
+function dossierFor(id) {
+  return Object.hasOwn(DOSSIERS, id) ? DOSSIERS[id] : null;
+}
+function panelForObjective(id) {
+  if (typeof id !== 'string') return null;
+  if (Object.hasOwn(CIRCUITS, id)) {
+    const { size, title, intro } = CIRCUITS[id];
+    return { id,type:'circuit',size,title,intro };
+  }
+  const dossier = dossierFor(id);
+  return dossier ? { id,type:'dossier',title:dossier.title,intro:dossier.intro } : null;
+}
+const INVESTIGATION_IDS = Object.freeze([...Object.keys(CIRCUITS), ...Object.keys(DOSSIERS)]);
+
+function beginInvestigation(id) {
+  const panel = panelForObjective(id);
+  if (!panel) return null;
+  const random = rng(stringSeed(id) ^ 0xbb7a75af);
+  if (panel.type === 'circuit') {
+    const tiles = makeCircuit(id,CIRCUITS[id]), source = 0;
+    const turns = tiles.map((_, i) => i === source ? 0 : random(4));
+    const state = { ...panel, tiles, turns, source };
+    if (inspectInvestigation(state).solved) state.turns[1] = (state.turns[1] + 1) & 3;
+    return state;
+  }
+  const source = dossierFor(id);
+  const cards = source.cards.slice(), clues = source.clues.slice();
+  const order = cards.map(card => card.id);
+  for (let i=order.length-1; i>0; i--) {
+    const k = random(i+1); [order[i],order[k]] = [order[k],order[i]];
+  }
+  const state = { ...panel, cards, clues, order };
+  if (inspectInvestigation(state).solved) state.order.push(state.order.shift());
+  return state;
+}
+
+function inspectCircuit(state) {
+  const { size, tiles, turns, source } = state;
+  const n = size * size, energized = Array(n).fill(false);
+  if (!Array.isArray(turns) || turns.length !== n || turns[source] !== 0 ||
+      !turns.every(turn => Number.isInteger(turn) && turn >= 0 && turn <= 3)) {
+    return { solved:false,total:n,valid:0,energized };
+  }
+  const masks = tiles.map((mask, i) => rotateMask(mask,turns[i]));
+  let valid = 0, links = 0, matchingLinks = 0;
+  const neighbours = Array.from({ length:n }, () => []);
+  for (let i=0;i<n;i++) {
+    const x = i % size, y = Math.floor(i / size);
+    let fits = true;
+    for (const d of DIRECTIONS) {
+      if (!(masks[i] & d.bit)) continue;
+      links++;
+      const xx = x + d.dx, yy = y + d.dy;
+      if (!inBounds(xx,yy,size)) { fits=false; continue; }
+      const j = yy * size + xx;
+      if (!(masks[j] & d.opposite)) { fits=false; continue; }
+      matchingLinks++;
+      neighbours[i].push(j);
+    }
+    if (fits) valid++;
+  }
+  const queue = [source];
+  energized[source] = true;
+  for (let i=0;i<queue.length;i++) {
+    for (const j of neighbours[queue[i]]) if (!energized[j]) { energized[j]=true; queue.push(j); }
+  }
+  return { solved:valid === n && queue.length === n,total:n,valid,energized,
+    connected:queue.length,links,matchingLinks };
+}
+
+function inspectDossier(state) {
+  const total = state.clues.length, order = state.order;
+  if (!Array.isArray(order) || order.length !== state.cards.length ||
+      new Set(order).size !== order.length || order.some(id => !state.cards.some(card => card.id === id))) {
+    return { solved:false,total,valid:0,energized:[] };
+  }
+  const rank = new Map(order.map((id,i) => [id,i]));
+  const matches = state.clues.map(clue => rank.get(clue.before) < rank.get(clue.after));
+  const valid = matches.filter(Boolean).length;
+  return { solved:total > 0 && valid === total,total,valid,energized:[],matches };
+}
+
+function inspectInvestigation(state) {
+  if (state?.type === 'circuit') return inspectCircuit(state);
+  if (state?.type === 'dossier') return inspectDossier(state);
+  return { solved:false,total:0,valid:0,energized:[] };
+}
+
+function hintInvestigation(state) {
+  if (state?.type === 'circuit') {
+    const status = inspectCircuit(state);
+    const incorrect = state.turns.map((turn,i) => ({ i, incorrect:rotateMask(state.tiles[i],turn) !== state.tiles[i] }))
+      .filter(entry => entry.incorrect);
+    const choice = incorrect.find(({i}) => status.energized[i]) ?? incorrect[0];
+    if (choice) state.turns[choice.i] = 0;
+    return state;
+  }
+  if (state?.type === 'dossier') {
+    const wanted = state.cards.map(card => card.id);
+    const i = wanted.findIndex((id,k) => state.order[k] !== id);
+    if (i >= 0) {
+      const j = state.order.indexOf(wanted[i]);
+      if (j >= 0) state.order.splice(i,0,state.order.splice(j,1)[0]);
+    }
+  }
+  return state;
+}
+
+function validateInvestigation(id, proof) {
+  if (!proof || proof.id !== id) return false;
+  const state = beginInvestigation(id);
+  if (!state) return false;
+  if (state.type === 'circuit') state.turns = proof.turns;
+  else state.order = proof.order;
+  return inspectInvestigation(state).solved;
+}
+
+// Deterministic test/reference walk. The browser gets the scrambled work order.
+function referenceSolution(id) {
+  const panel = panelForObjective(id);
+  if (!panel) return null;
+  return panel.type === 'circuit'
+    ? { id,turns:Array(panel.size * panel.size).fill(0) }
+    : { id,order:dossierFor(id).cards.map(card => card.id) };
+}
+
+return { rotateMask, panelForObjective, INVESTIGATION_IDS, beginInvestigation, inspectInvestigation, hintInvestigation, validateInvestigation, referenceSolution };
+})();
+modules["story-data"] = (() => {
+// Author-owned campaign content. Objectives describe real events consumed by Campaign.
+// Named evidence is not sellable ore. Coins buy tools; escrow is committed to the buyout.
+
+const line = (speaker, text) => ({ speaker, text });
+const mood = (text) => line('', text);
+
+function block(id, title, lines, meta = {}) {
+  return {
+    id, title, ...meta, lines,
+    text: lines.map(({ speaker, text }) => speaker ? speaker + ': ' + text : text).join('\n\n'),
+  };
+}
+
+const radio = (id, title, when, lines) => block(id, title, lines, { when, required: false });
+const memory = (id, title, lines) => block(id, title, lines, { required: true });
+
+const goal = (id, event, label, hint, details = {}) => ({
+  id, event, label, hint, target: 1, ...details,
+});
+const arrive = (id, room, label, hint) => goal(id, 'room', label, hint, { site: room });
+const point = (id, event, site, label, hint, details = {}) => goal(id, event, label, hint, { site, ...details });
+const sample = (id, item, target, label, hint) => goal(id, 'resource', label, hint, { kind: item, item, target });
+const deposit = (id, site, item, amount, label, hint) => point(id, 'deposit', site, label, hint, { item, amount });
+const survey = (id, sites, label, hint) => goal(id, 'survey', label, hint, { sites, target: sites.length, uniqueBy: 'site' });
+const combat = (id, target, label, hint, details = {}) => goal(id, 'combat', label, hint, { target, uniqueBy: 'enemyId', ...details });
+const tagged = (id, label, pace = 0.65) => ({ id, label, pace });
+
+function chapter(id, act, region, title, summary, unlockZone, reward, objectives, scenes, flashback) {
+  return {
+    id, zone: id, act, region, title, summary, unlockZone, reward,
+    objectives: objectives.map((objective) => ({ zone: id, ...objective })),
+    scenes, flashback,
+  };
+}
+
+const BUYOUT_PRICE = 18_000;
+
+const STORY = [
+  chapter(
+    'lift-town', 1, 'Посёлок Подъёмный', 'Смена, которой не было',
+    'Первый заказ Иды оплачивает работу, а старая доска смен указывает, где искать настоящие записи об аварии.',
+    'ash-steppe', { coins: 160, escrow: 600 },
+    [
+      arrive('town-gallery', 'lift-town-approach', 'Найди учебную выработку', 'Спустись по пологой галерее за мастерской. Прямая шахта не нужна.'),
+      sample('town-copper', 'copper', 6, 'Добудь шесть проб меди', 'Рыжие жилы есть у подъёмника и вдоль галереи. Оставь шесть в рюкзаке для заказа Иды.'),
+      deposit('town-workorder', 'lift-town-relay', 'copper', 6, 'Сдай пробы Иде у верстака', 'Найди отмеченный проверочный верстак. Сдай здесь ровно шесть, не продавай их через обычный магазин.'),
+      arrive('town-deep', 'lift-town-deep', 'Спустись в старый нарядный зал', 'За учебной выработкой ищи первые белые насечки на стене. Там старый нарядный зал.'),
+      point('town-board', 'survey', 'shift-board', 'Сними оттиск с доски смен', 'Сосчитай крепёж: один нижний прижим закрывает соскобленную строчку. На отметке у доски останется оттиск.'),
+    ],
+    [
+      radio('town-ida', 'Первый заказ', 'zone-enter', [
+        line('Ида', 'Медь из заказа куплю по наряду. Монеты трать на бур или защиту. Есть ещё резерв выкупа: община выделяет долю за каждое проверенное дело. Это не кошелёк. Купить на него ничего, кроме контроля над компанией, нельзя.'),
+        line('Оррик', 'Я здесь потому, что Миру вычеркнули. Сначала посмотрю, откуда.'),
+      ]),
+      radio('town-graphite', 'Графит и бумага', 'objective:town-workorder', [
+        line('Ида', 'Пробы приняли. Возьми бумагу и графит. На старой доске имена сошлифовали, но вокруг букв металл всё ещё неровный.'),
+        line('Оррик', 'В новом списке нет моей сестры. Значит, начну со старого.'),
+      ]),
+    ],
+    memory('ash-memory-01', 'Два коротких', [
+      mood('Перед каждой сменой Мира проверяла лампу, пальцем прижимая колпачок. В тот день она украла у брата ремешок для свистка: у её ладоней в перчатках не хватало силы затянуть старый узел. Оррик перетянул его так, что потом самому пришлось отпарывать конец.'),
+      line('Мира', 'Два коротких. Если не видишь напарника, это значит «я здесь», а не «работай дальше».'),
+      mood('У проходной Оррик сквозь дождь видел, как она вставила жетон в нижнюю строку. После обвала эта строка блестела, будто по ней только что прошлись напильником.'),
+      line('Дежурный', 'Её смены здесь не было. Список чистый.'),
+      mood('Оттиск, сделанный спустя годы, сохраняет бороздки под краской: МИРА. Рядом выцарапано «ветровая пломба, степь». Не догадка. Первая вещь, которую можно кому-то показать.'),
+    ]),
+  ),
+
+  chapter(
+    'ash-steppe', 1, 'Пепельная степь', 'След против ветра',
+    'Ветрозащиты покажут, откуда вышел аварийный поток. Увези тяжёлую пломбу в укрытие, не оставляя единственную улику снаружи.',
+    'glass-cistern', { coins: 210, escrow: 800, tools: { drill: 1 } },
+    [
+      arrive('steppe-entry', 'ash-steppe-approach', 'Выйди к ветрозащитной гряде', 'Двигайся вдоль низких чёрных щитов: между скоплениями пепла есть ровный след.'),
+      survey('steppe-baffles', ['ash-steppe-relay', 'ash-steppe-exit'], 'Сверь следы на двух ветрозащитах', 'Сравни наплывы налево и направо от галереи. Нужны два разных щита: одна сторона следа ничего не доказывает.'),
+      combat('steppe-scavengers', 2, 'Отгони двух падальщиков от тяги', 'Уходи из рывка прыжком или ныряй под край площадки. Нужно поразить двух разных падальщиков в районе.'),
+      arrive('steppe-vault', 'ash-steppe-deep', 'Доберись до гнезда пломбы', 'Пломба под дальним щитом, там, где окалина легла на подветренную сторону.'),
+      point('steppe-seal', 'recovery', 'wind-seal', 'Освободи ветровую пломбу', 'Вынь пломбу из держателя. Она тяжёлая; темп будет ниже, пока не сдашь её на крайний пост.', { carry: tagged('wind-seal-crate', 'Кассета ветровой пломбы', 0.68) }),
+      point('steppe-deliver', 'deposit', 'ash-steppe-exit', 'Доставь пломбу к укрытию', 'Возвращайся к отмеченной обратной стойке и сдавай кассету как улику, а не руду.', { deliver: 'wind-seal-crate' }),
+    ],
+    [
+      radio('steppe-branch', 'Куда лёг пепел', 'zone-enter', [
+        line('Ида', 'Проверь оба щита. Если авария началась с обвала, порыв разбросал бы пепел наружу. Здесь пыль прибита внутрь.'),
+        line('Оррик', 'Рапорт говорит, что воздух шёл в другую сторону. Приблизимся, пусть камень ответит за рапорт.'),
+      ]),
+      radio('steppe-proof', 'Обратный клапан', 'objective:steppe-baffles', [
+        line('Ида', 'Сравнила две насечки. Поток действительно развернулся к шестому штреку. Пломба даст номер контура, который вёл к нему.'),
+      ]),
+    ],
+    memory('ash-memory-02', 'Красная метка', [
+      mood('Мира принесла в мастерскую лист жестянки со следом красной краски. Казалось, будто её рукав располосовало. На самом деле на стенке воздуховода перевернулся флажок, и она тёрла след, чтобы убедиться: не ржавчина.'),
+      line('Мира', 'Свежая краска сверху. Тяга развернулась, а они закрыли заявку как царапину.'),
+      line('Оррик', 'Я посмотрю после моей смены.'),
+      mood('Он так и не дошёл. Теперь на пломбе читается номер того же канала. Краска и пепел лежат в одном направлении, и красный крест был не чьей-то мнительностью. Оррик долго перебирает пачку оттисков. Даже сейчас ему хочется сказать «потом».'),
+      line('Оррик', 'Нет. Ни одну следующую жалобу нельзя задвинуть под подпорку.'),
+    ]),
+  ),
+
+  chapter(
+    'glass-cistern', 1, 'Стеклянная цистерна', 'Сброс давления',
+    'Прочитай уровень воды, открой обходной сброс и сравни следы на барабане с пробой стенки.',
+    'echo-quarry', { coins: 250, escrow: 1000 },
+    [
+      arrive('cistern-entry', 'glass-cistern-approach', 'Найди смотровой помост', 'Шагай по верхнему краю до цистерны. Синий отблеск показывает воду, а не пустой провал.'),
+      point('cistern-drain', 'power', 'glass-cistern-relay', 'Открой обходной слив', 'Управление сбросом на боковом помосте. Следи, как за панелью меняется поток.', { gate: 'glass-cistern-relay' }),
+      sample('cistern-alloy', 'silver', 4, 'Возьми четыре пробы серебра', 'После сброса проверь серебристые жилы на сухой стороне. Выданный бур II вскрывает серебро.'),
+      point('cistern-deep', 'survey', 'glass-cistern-relay', 'Сверь показание после сброса', 'После отбора проб проверь панель слива на боковом помосте. Движение воды должно подтвердить снижение уровня.', { sensor: 'glass-cistern-relay' }),
+      point('cistern-drum', 'recovery', 'pressure-drum', 'Извлеки барабан давления', 'Барабан в сухом дальнем кармане за стеклом. Дойди по уступу и забери носитель целиком.'),
+      deposit('cistern-compare', 'glass-cistern-exit', 'silver', 4, 'Сверь четыре пробы с барабаном', 'На обратном посту сдай четыре пробы в набор сравнения; они не уйдут на рынок.'),
+    ],
+    [
+      radio('cistern-level', 'Верхняя линия воды', 'zone-enter', [
+        line('Ида', 'Запомни, где стекло сухое. После переключения увидишь нижний след. Уровень важнее любой подписи в бумагах.'),
+      ]),
+      radio('cistern-rhythm', 'Сметённая строка', 'objective:cistern-drum', [
+        line('Оррик', 'Сигнал на барабане появился до обвала. Они знали, что случилось со сбросом, пока лифт ещё ходил.'),
+        line('Ида', 'Берём пробы и не гадаем. Один барабан может врать. Вода и стенка не договорятся.'),
+      ]),
+    ],
+    memory('ash-memory-03', 'Пустой кружок', [
+      mood('В нарядной каждый датчик был кружком. Если лампа горела, бригадир проверял линию, а если не горела, рисовал галочку и отправлял смену дальше. Мира принесла маленькую лампочку с короткими волосками провода.'),
+      line('Мира', 'Датчик передавал красный. Галочка появилась после того, как лампу вынули.'),
+      line('Оррик', 'Кто вынул?'),
+      line('Мира', 'Я видела пустой патрон. Человека не видела. Так и запиши.'),
+      mood('Он ведёт пальцем по борозде на барабане. Время подтверждено пробами: давление выросло раньше, чем в сводке остановили лифт. Но имени всё ещё нет. Оррик сдерживается и пишет так, как она просила: только то, что доказано.'),
+    ]),
+  ),
+
+  chapter(
+    'echo-quarry', 2, 'Эховый карьер', 'Не верь первому эху',
+    'Из трёх точек отдели голос в перегоне от отражений. Защити путь к катушке, на которой слышен живой человек.',
+    'root-fault', { coins: 290, escrow: 1200, tools: { pulse: 1 } },
+    [
+      arrive('echo-entry', 'echo-quarry-approach', 'Войди в слоистый карьер', 'У серых стен два яруса. Оставайся у отметок, пока не увидишь развилку звуковода.'),
+      survey('echo-triangulate', ['echo-quarry-relay', 'echo-quarry-exit', 'voice-reel'], 'Сними отклик в трёх разных местах', 'Поочерёдно отметь нижнюю плиту, боковой уступ и далёкую нишу. Один отклик может быть ложным эхом.'),
+      combat('echo-clearance', 2, 'Очисти путь катушки от двух дозорных', 'Отведи дозорных на широкие площадки. Они должны быть разными; пугать того же дважды недостаточно.'),
+      arrive('echo-deep', 'echo-quarry-deep', 'Доберись до стены звукозаписи', 'Ищи глубинный карман со старыми штырями кабеля.'),
+      point('echo-reel', 'recovery', 'voice-reel', 'Сними катушку аварийной связи', 'После трёх замеров в нише можно отделить голос от фантомных ударов. Забери саму ленту.'),
+    ],
+    [
+      radio('echo-guide', 'Где настоящий голос', 'zone-enter', [
+        line('Ида', 'Голос отражается через пустоты. Ищи тот, после которого пауза длиннее, чем эхо. Снимешь три отклика, сравню записи.'),
+        line('Оррик', 'После обвала мне всю ночь казалось, что кто-то отвечает. Сначала измерю, потом поверю.'),
+      ]),
+      radio('echo-sound', 'Дежурный в эфире', 'objective:echo-reel', [
+        line('Запись', 'Шестому, держитесь. Тарен на связи. Одиннадцать человек у развилки. Нижнее укрытие ещё открыто.'),
+        line('Ида', 'Тарен. Он живёт у Соляных причалов. Только не считай его ни оправданным, ни виноватым, пока не поговоришь.'),
+      ]),
+    ],
+    memory('ash-memory-04', 'Что не было эхом', [
+      mood('В детстве они с Мирой играли у эстакады. Оррик кричал своё имя один раз и на каждый отголосок делал шаг. Мира считала не отголоски, а паузы между ними. Когда он попросил повторить игру, она не крикнула вообще.'),
+      line('Мира', 'Эхо не умеет ждать ответа. Вот и вся хитрость.'),
+      mood('На катушке Тарен дважды говорит «держитесь», затем ждёт. Через несколько секунд слышно, как из-под шумов кто-то отбил два коротких. Это не крик о помощи из пустых пород. Диспетчер получил ответ. И сводка о том, что связь оборвалась сразу, снова не совпадает с вещами.'),
+      line('Оррик', 'Она не пропала из эфира. Её убрали из записей.'),
+    ]),
+  ),
+
+  chapter(
+    'root-fault', 2, 'Разлом корней', 'Корни помнят дорогу',
+    'Увидь, куда ушло тепло, прорежь путь к метке спасения и восстанови маршрут тех, кто вышел из штрека.',
+    'iron-ridge', { coins: 335, escrow: 1400, tools: { drill: 2 } },
+    [
+      arrive('root-entry', 'root-fault-approach', 'Найди развилку живых корней', 'Голубые вены на стене растут по влажному боку. Не иди прямо под горячую трещину.'),
+      point('root-coolant', 'power', 'root-fault-relay', 'Охлади горячую ветку разлома', 'Переключи старый контур у бокового щита, чтобы открыть ветку к следу и увидеть куда уходит охлаждение.', { gate: 'root-fault-relay' }),
+      goal('root-pulse', 'pulse_hit', 'Расчисти корневую нору импульсом', 'Подойди к противнику на расстояние волны и используй полученный импульс. Простое нажатие без цели не засчитывается.'),
+      point('root-deep', 'survey', 'root-fault-relay', 'Проверь охлаждение на боковом щите', 'Нужна настоящая тёмная корка в смотровой полосе. После встречи вернись к щиту и проверь датчик.', { sensor: 'root-fault-relay' }),
+      point('root-trace', 'recovery', 'blue-trace', 'Сними отпечаток следа эвакуации', 'Ниже норы, на спасательной полке, сравни прямые и обратные отпечатки. Возьми их как одну улику.'),
+      point('root-section', 'survey', 'root-fault-exit', 'Отметь выход старой спасательной ветки', 'Сверь метку с обратным выходом. Только оба конца доказывают, что этот путь работал.'),
+    ],
+    [
+      radio('root-haze', 'Здесь кто-то шёл', 'zone-enter', [
+        line('Ида', 'Тёплые корни сбросили синюю пыль в день аварии. Там, где прошлись по ней, ветка светилась слабее.'),
+        line('Оррик', 'Посмотрю не только куда они бежали. Посмотрю, кто шёл навстречу.'),
+      ]),
+      radio('root-print', 'Обе стороны', 'objective:root-trace', [
+        line('Оррик', 'Одни и те же насечки на подошвах. Сначала Мира вывела смену. Потом повернула обратно.'),
+        line('Ида', 'Запиши тех, кто вышел. Дай их семьям сказать самим, что было дальше.'),
+      ]),
+    ],
+    memory('ash-memory-05', 'Трое через корни', [
+      mood('По следам вышло трое: один волочил подошву, двое держались за общий поручень. Пыль легла на края ботинок, когда они перевалились через полку. Четвёртая пара — Мирина — оставила обратный след.'),
+      mood('За месяц до обвала она учила Оррика не лезть прямо за человеком, если под ногами пусто. Они положили над трещиной доску, а он хотел прискочить с дальнего края и подхватить её за локоть.'),
+      line('Мира', 'Сначала сделай выход, потом зови. Без выхода ты просто второй человек в яме.'),
+      mood('Теперь Оррик отметит оба конца настоящего выхода. Она не случайно оказалась рядом: она привела людей и пошла проверять, остался ли кто за затвором. Причина возвращения не записана ни в одном выдуманном отчёте.'),
+    ]),
+  ),
+
+  chapter(
+    'iron-ridge', 2, 'Железный хребет', 'Чей ключ',
+    'Именной ключ оставил след на ленте управления. Нужны проба жар-руды, контрольный пост и свободный коридор к самописцу.',
+    'frost-depot', { coins: 370, escrow: 1600 },
+    [
+      arrive('ridge-entry', 'iron-ridge-approach', 'Войди в гулкую машинную галерею', 'Крепления у входа ведут в обход обрыва. Узкие балки годятся для прыжка, не для боя.'),
+      sample('ridge-cinder', 'ember', 3, 'Добудь три образца жар-руды', 'Тёплая оранжевая жила на ветке машинной галереи. Бур III уже выдан.'),
+      deposit('ridge-datum', 'iron-ridge-relay', 'ember', 3, 'Сверь руду в контрольной камере', 'Три образца открывают показание эталонного следа. Нужны именно рудные пробы, не деньги.'),
+      combat('ridge-guard', 2, 'Отведи двух сторожей от самописца', 'В широком месте есть куда отступить, когда противник разгоняется. Импульс помогает сбить подход.'),
+      arrive('ridge-deep', 'iron-ridge-deep', 'Доберись до старого поста управления', 'Ищи толстые кронштейны и низкий отсек самописца на дальней стороне.'),
+      point('ridge-tape', 'recovery', 'control-tape', 'Сними ленту с оттиском ключа', 'Лента читается после сверки с эталоном на боковом посту. Забери носитель целиком.'),
+    ],
+    [
+      radio('ridge-air', 'Не «неисправность»', 'zone-enter', [
+        line('Ида', 'Датчик доказывает, что давление прыгнуло. Здесь ищем, кто после сигнала держал выпуск закрытым. Автоматика не оставляла оттиск именного ключа.'),
+      ]),
+      radio('ridge-varn', 'Служебный канал', 'objective:ridge-tape', [
+        line('Варн', 'Я удержал предприятие на плаву. Это были считанные минуты, иначе заказы ушли бы с планеты.'),
+        line('Оррик', 'У вас была рука на ключе, а не только на бухгалтерской книге. Я сохранил ленту.'),
+      ]),
+    ],
+    memory('ash-memory-06', 'Пол-оборота до щелчка', [
+      mood('Оттиск показывает не только фамилию. После точки ручного возврата стоит ещё одна короткая черта. Оператору пришлось довернуть ключ до конца, чтобы пересилить остановку.'),
+      mood('Мира однажды показала Оррику такой ключ в мастерской и попросила не вращать его в воздухе, как игрушку.'),
+      line('Мира', 'Ручной режим для того, у кого больше сведений, а не для того, у кого больше власти. Если не уверен, оставь остановку.'),
+      mood('На бумаге рядом расписка Варна: «обеспечить выпуск до отгрузки». Он не один придумал правила, но именно он один имел этот ключ. Теперь можно произнести его имя, не добавляя «мне кажется». Оррик записывает и первый красный сигнал, и следующий ручной поворот. Оба события останутся в деле.'),
+    ]),
+  ),
+
+  chapter(
+    'frost-depot', 2, 'Склад инейников', 'Кого не было в ведомости',
+    'Проверь метку холодного хранения и вынеси ящик со сменным журналом в отсек, где его примут без подмены.',
+    'brine-docks', { coins: 410, escrow: 1800 },
+    [
+      arrive('frost-entry', 'frost-depot-approach', 'Спустись на склад упаковки', 'Из проходной держись у освещённых колышков; издалека склад похож на тупик.'),
+      point('frost-seal', 'survey', 'frost-depot-relay', 'Сверь номер нетронутой печати', 'Сначала делай контрольный оттиск на боковой стойке. Журнал должен выйти с той же печатью.'),
+      arrive('frost-deep', 'frost-depot-deep', 'Найди полки замороженного учёта', 'Старый склад лежит ниже кладовых. Путь проходит под длинными опорами и подходит к ряду ящиков.'),
+      point('frost-ledger', 'recovery', 'cold-ledger', 'Возьми закрытый ящик с журналом', 'Не вытаскивай отдельные листы. При переноске весь ящик займёт руки и замедлит ход.', { carry: tagged('frost-ledger-case', 'Опечатанный ящик смены', 0.62) }),
+      point('frost-witness', 'deposit', 'frost-depot-exit', 'Передай опечатанный ящик в сухой отсек', 'Возвращайся к сухому выходу. Сверка там, не у торговца; оставь печать целой.', { deliver: 'frost-ledger-case' }),
+    ],
+    [
+      radio('frost-case', 'Снять копию недостаточно', 'zone-enter', [
+        line('Ниса', 'Сохрани сам ящик. Этот номер не печатали больше одного раза. Если принести одиночный лист, владельцы скажут, что мы вложили его вчера.'),
+      ]),
+      radio('frost-names', 'Шесть строк', 'objective:frost-witness', [
+        line('Оррик', 'Шесть человек отмечались обычными жетонами. После аварии их смену назвали пробной.'),
+        line('Ниса', 'Пробный наряд не лишает людей имени. Резерв принимает этот акт; с оригиналом увидим, кто исправил список.'),
+      ]),
+    ],
+    memory('ash-memory-07', 'Не «в деле»', [
+      mood('В первой графе напротив Миры стоит подпись. Во второй стоит штамп, что бригада отправилась вниз. Третья предназначена для возврата. После отметки об аварии эту графу перенесли в приложение, где нет фамилий.'),
+      mood('Оррик в тот год таскал по конторам бумагу о смерти. Ему возвращали её из одного окна за другим, потому что графа «в деле» была пуста. Он думал, что плохо говорит и нужно попробовать ещё раз.'),
+      line('Ниса', 'Никто не должен доказывать, что его близкий заслуживал строчки. Теперь это обязанность компании.'),
+      mood('Оррик считает шесть имён и оставляет края листа чистыми. Он не будет дописывать ни одного без семьи, но никого уже нельзя будет стереть незаметно.'),
+    ]),
+  ),
+
+  chapter(
+    'brine-docks', 2, 'Соляные причалы', 'Тарен на связи',
+    'Живой диспетчер скрывался не в архиве. Добудь подлинную грузовую ведомость, затем выслушай, как он решился изменить показания.',
+    'shaft-six', { coins: 460, escrow: 2000, tools: { armor: 1 } },
+    [
+      arrive('docks-entry', 'brine-docks-approach', 'Выйди к затопленному стапелю', 'Светлые верхушки свай показывают проходы. Отмечай, где есть опора до поворота.'),
+      point('docks-taren', 'talk', 'brine-docks-relay', 'Найди Тарена у первого причала', 'Он остаётся у боковой стойки. Сначала назови канал и номер катушки, не обвиняй вслепую.'),
+      arrive('docks-deep', 'brine-docks-deep', 'Выйди к дальнему причальному карману', 'От первого причала иди по сухим выступам; дальний карман почти закрыт соляными корками.'),
+      point('docks-manifest', 'recovery', 'barge-manifest', 'Забери грузовую ведомость смены', 'Семьи вывозили по грузовому номеру без фамилий. Нужен тот лист, по которому их приняла другая смена.'),
+      point('docks-testimony', 'talk', 'brine-docks-exit', 'Запиши показания Тарена на обратном посту', 'Сверь лист с тем, кто снял отметки. Прими показания, но не обещай снять с него ответственность.'),
+    ],
+    [
+      radio('docks-greeting', 'Держитесь', 'objective:docks-taren', [
+        line('Тарен', 'Слышал их все эти минуты. Когда приказали переписать сводку, позвал помощь с грузового причала, а список всё-таки переписал. Это два разных поступка.'),
+        line('Оррик', 'Так и запишем. Ни один не сотрёт другого. Где лист той баржи?'),
+      ]),
+      radio('docks-return', 'Обратная подпись', 'objective:docks-testimony', [
+        line('Тарен', 'В тот раз я держал авторучку боком, чтобы подпись не узнали. Сейчас подпишу нормально. Мира не выходит ни из этого листа, ни из моей памяти.'),
+      ]),
+    ],
+    memory('ash-memory-08', 'Кто вернулся за лампой', [
+      mood('В ночь аварии Тарен встретил Оррика у ворот. На рукаве диспетчера пахло мокрой солью. Он сказал только, что дальше не пускают, и протянул лампу без стекла. Тогда Оррик решил, что Тарен не выходил из своей будки и боится перешагнуть порог.'),
+      mood('В баржевой ведомости время не пляшет. Диспетчер действительно успел вывести людей к причалу, а после вернулся в контору и подписал ложь начальника. Помощь не превратила ложь в правду. Ложь не вернула людей в воду.'),
+      line('Оррик', 'Я не могу отдать тебе её прощение. Могу передать твои показания.'),
+      line('Тарен', 'Поэтому я и пришёл.'),
+      mood('Он ставит вторую подпись под первой, не закрывая ни одной буквы.'),
+    ]),
+  ),
+
+  chapter(
+    'shaft-six', 3, 'Шестой штрек', 'Вход с другой стороны',
+    'Пройди по восстановленному маршруту, найди кассету Миры и пронеси её обратно по спасательной ветке.',
+    'archive-ring', { coins: 500, escrow: 2200 },
+    [
+      arrive('six-again', 'shaft-six-approach', 'Найди новый вход в шестой штрек', 'Не бей старый завал напрямик. Голубые отметки ведут от боковой галереи.'),
+      survey('six-markers', ['shaft-six-relay', 'mira-whistle', 'shaft-six-exit'], 'Отметь три спасательные точки', 'Нужны связь у перемычки, полка у затвора и обратный выход. Только тогда обратный путь записан целиком.'),
+      goal('six-pulse', 'pulse_hit', 'Останови стража импульсом', 'На широком участке выжди сближение и попади по противнику волной, а не трать заряд в пустую шахту.'),
+      arrive('six-deep', 'shaft-six-deep', 'Подойди к площадке последнего сигнала', 'Площадка у дальнего затвора, там в стене старый поручень без краски.'),
+      point('six-whistle', 'recovery', 'mira-whistle', 'Достань спасательную кассету Миры', 'Оставь породу на месте. Поднимай только ящик для найденных вещей. Свисток лежит внутри под мокрой тканью.', { carry: tagged('mira-rescue-case', 'Спасательная кассета Миры', 0.64) }),
+      point('six-unseal', 'deposit', 'shaft-six-exit', 'Вынеси кассету по отмеченной ветке', 'Назад к обратному выходу, где вы отметили безопасный путь. Кассету примет выездной пост, не рынок.', { deliver: 'mira-rescue-case' }),
+    ],
+    [
+      radio('six-entrance', 'Право вернуться', 'zone-enter', [
+        line('Ида', 'Если вспомнишь что-то у входа, остановись. Дело не требует идти через старый обвал. Мы нашли другую ветку.'),
+        line('Оррик', 'Сегодня защищу путь обратно прежде, чем полезу вперёд. Так она учила.'),
+      ]),
+      radio('six-retreat', 'Не расчищай имена', 'objective:six-whistle', [
+        line('Ида', 'Подняли только кассету. Остальное оставим семье и спасателям, не будем превращать место в пустую породу.'),
+        line('Оррик', 'Я слышал её тогда. Теперь спущусь не для того, чтобы услышать ещё раз. Выйду, чтобы меня услышали наверху.'),
+      ]),
+    ],
+    memory('ash-memory-09', 'Сигнал, на который ответят', [
+      mood('Оррик слышал два коротких из-за завала. Он хотел ответить так же, но свисток был у Миры. Тогда он постучал по рельсам костяшками, пока из-под рукава не выступила кровь. Утром на ладони были ссадины, и он много лет принимал их за доказательство, что мог сделать больше.'),
+      mood('В спасательной кассете рядом со свистком записка на обороте карточки. «Трое прошли. У нижнего затвора ещё люди. Я остаюсь, связь наверх есть». Мира не ждала, что он отменит случившееся. Она ждала, что тот, кому слышно, передаст дальше.'),
+      line('Оррик', 'Я здесь. Понял.'),
+      mood('Он не свистит в ответ пустой шахте. Ставит время и место находки, проверяет обратный путь и идёт к живым.'),
+    ]),
+  ),
+
+  chapter(
+    'archive-ring', 3, 'Кольцо архива', 'Неподменяемая копия',
+    'Согласуй независимые метки. Внешняя копия докажет, какие оригиналы обязаны открыться после смены владельца.',
+    'council-spire', { coins: 560, escrow: 2400 },
+    [
+      arrive('ring-entry', 'archive-ring-approach', 'Войди в наружное кольцо учёта', 'Внутреннее хранилище вне доступа. Ищи внешний контрольный ход, который не требует ключа владельца.'),
+      survey('ring-crosscheck', ['archive-ring-relay', 'archive-mirror', 'archive-ring-exit'], 'Сверь три независимые архивные метки', 'Проверь начало, дальний считыватель и выход. Их расхождения укажут, где заменили настоящий номер.'),
+      combat('ring-wardens', 2, 'Освободи два прохода к копировальной', 'Уведи противников от тесных щелей. Каждый поверженный страж считается только один раз.'),
+      arrive('ring-deep', 'archive-ring-deep', 'Доберись до наружной копировальной', 'От регистрационной стенки есть ход к удалённому считывателю. Не пытайся взломать закрытые двери архива.'),
+      point('ring-index', 'recovery', 'archive-mirror', 'Сними заверенную опись оригиналов', 'Опись перечисляет документы, не открывая их. Сохрани её отдельно от уже найденных копий.'),
+      point('ring-lodge', 'deposit', 'archive-ring-exit', 'Передай опись в открытый реестр общины', 'Сдай опись на внешнем посту. Теперь хранитель не сможет объявить, будто этих оригиналов не было.'),
+    ],
+    [
+      radio('ring-two-doors', 'Две двери', 'zone-enter', [
+        line('Ниса', 'У владельца доступ к бумагам, а у общины право знать их номера и даты. Первая дверь закрыта. Вторая обязана быть открытой. Не меняй эти права местами.'),
+      ]),
+      radio('ring-index-radio', 'Книга на месте', 'objective:ring-index', [
+        line('Оррик', 'Опись показывает и общий приказ, и журнал исправлений. Тут даже наша старая заявка о ветре.'),
+        line('Ниса', 'Теперь от покупки нельзя будет оставить только вывеску. Всё, что есть в описи, должно перейти вместе с контролем.'),
+      ]),
+    ],
+    memory('ash-memory-10', 'Для кого нужен подлинник', [
+      mood('За неделю до аварии Оррик спросил Миру, зачем она каждый раз сохраняет копию заявки. Он считал, что это привычка человека, которого часто просят расписаться в двух местах.'),
+      line('Мира', 'Не чтобы спорить с мастером. Чтобы следующий человек увидел, что до него предупреждали.'),
+      mood('Внешняя опись показывает, что заявка не исчезла. Домашний лист Миры и экземпляр компании занимают соседние номера. Компания торговала не только тоннами руды. Она решала, кто узнает о предупреждении и когда.'),
+      line('Оррик', 'Когда откроем архив, сначала отдадим семьям их листы. Потом публикуем приказ и исправления. Боль людей приложением к докладу не будет.'),
+      mood('Ниса записывает это отдельным условием договора. Без него внешний реестр примет находки, но Оррик не поставит свою подпись.'),
+    ]),
+  ),
+
+  chapter(
+    'council-spire', 3, 'Башня общин', 'Цена подписи',
+    'Собери согласие общин, получи запечатанный мандат и приложи условия выкупа. Сделку нужно заключить отдельно.',
+    null, { coins: 650, escrow: 3000 },
+    [
+      arrive('spire-entry', 'council-spire-approach', 'Найди публичную приёмную общин', 'Таблички ведут вдоль открытой лестницы к приёмной. Это не частный кабинет Варна.'),
+      point('spire-conditions', 'talk', 'council-spire-relay', 'Обсуди условия передачи с Нисой', 'На открытом посту подтверди условия: архив, имена семей, независимая проверка, работа без ручных распоряжений Варна.'),
+      arrive('spire-deep', 'council-spire-deep', 'Дойди до зала запечатанных пакетов', 'Дальний отсек хранения отделён от столов совета. Не спеши тратить резерв, пока мандат не приложен.'),
+      point('spire-vote', 'recovery', 'sealed-vote', 'Забери мандат с подписями общин', 'Возьми пакет для открытого протокола. Он не является автоматически заключённой сделкой.'),
+      point('spire-lodge', 'deposit', 'council-spire-exit', 'Зарегистрируй мандат и условия сделки', 'Сдай пакет на выходном посту, закрой последнюю память и только потом возвращайся к кнопке выкупа.'),
+    ],
+    [
+      radio('spire-offer', 'Цена молчания', 'objective:spire-conditions', [
+        line('Варн', 'Могу отдать вашу семейную запись сейчас. Ни совета, ни чужих издержек. Забираешь своё имя и уходишь.'),
+        line('Оррик', 'Она не вещь, которую я заберу у тебя из кармана. Откроем все приказы и дадим семьям самим забрать свои записи.'),
+        line('Ниса', 'Так и фиксирую. Покупается управление, не тишина.'),
+      ]),
+      radio('spire-layers', 'Три вещи на столе', 'objective:spire-lodge', [
+        line('Ниса', 'Условия зарегистрированы. Резерв пополнится за эту главу после последней памяти. До сделки ещё нужно твоё явное решение.'),
+        line('Оррик', 'Варн подпишет передачу контроля. Я подпишу обязательство, что имена уже не перепишут.'),
+      ]),
+    ],
+    memory('ash-memory-11', 'На чьё имя', [
+      mood('Мира взяла его с собой на общую планёрку однажды, когда Оррик хотел уйти из шахты, не сказав никому, что видел пустые предохранители. Она поставила его перед доской и показала незанятую строку.'),
+      line('Мира', 'Не пишут за того, кто сам может сказать. Пиши своё имя, я постою рядом.'),
+      mood('Он не написал. Тогда казалось, от имени на доске ничего не зависит, а с мастером придётся работать до конца недели. Теперь он видит весь путь одного пропуска: от пустого патрона до поддельной ведомости, от неё до отказа семье.'),
+      line('Оррик', 'Своё имя я поставлю на сделке. Их имена останутся их собственными.'),
+      mood('Мандат зарегистрирован вместе со всеми показаниями. Больше нет деталей, которых можно не заметить, если решить на минуту раньше.'),
+    ]),
+  ),
+];
+
+const EPILOGUE = block('ash-council-epilogue', 'Смена вышла', [
+  mood('На центральном столе переворачивают карточку: контрольный пакет перешёл от Варна к Оррику по мандату общин. Варн больше не может отдавать распоряжения шахте. Открываются сейфы не с монетами, а с оригиналами заявок, приказов и списка вернувшихся.'),
+  line('Ниса', 'Семьям передадим их листы лично. Приказ и его исправления открыты всем. Разбирательство теперь независимое.'),
+  line('Варн', 'Так ты всё-таки хотел разрушить моё дело.'),
+  line('Оррик', 'Мне не нужен пустой посёлок. Твоё право решать, чьих людей не было в смене, закончилось. Остальные работали не на твою ложь.'),
+  mood('У подъёмника Ида вешает два медных колокольчика. Если услышат два коротких, смену остановят; не до пересменки и не после последней тележки. Оррик привязывает старый свисток к нижней перекладине. Красный сигнал наконец горит там, где его видно.'),
+  line('Ида', 'Смену можно закрывать, Оррик. Все имена на месте.'),
+], { kind: 'epilogue', required: false });
+
+const LEGACY_EPILOGUE = block('legacy-archive', 'Прежний мандат', [
+  mood('Старый выкуп действителен: архив уже открыт, а бесконечные штреки остаются доступны. Новые свидетельства лежат в отдельном деле. Ни одно из них не отменяет подпись, которую ты уже поставил.'),
+], { kind: 'archive', required: false });
+
+return { BUYOUT_PRICE, STORY, EPILOGUE, LEGACY_EPILOGUE };
+})();
+modules["campaign"] = (() => {
+const DATA = modules["story-data"];
+const { panelForObjective, validateInvestigation } = modules["investigation"];
+
 // Economy and story are independent of the renderer and of the generated mine.
 // The caller applies advanceWorld before persisting the combined game state.
 
-const COMPANY_PRICE = 1640;
+const COMPANY_PRICE = Number.isSafeInteger(DATA.BUYOUT_PRICE) && DATA.BUYOUT_PRICE > 0 ? DATA.BUYOUT_PRICE : 18_000;
 const RESOURCES = [
   { id: 'copper', label: 'Медь', price: 10 },
   { id: 'silver', label: 'Серебро', price: 24 },
@@ -1394,289 +2954,469 @@ const FLASHBACKS = [
     text: 'К утру приказ Варна и настоящий список смены висели у входа в шахту. Семьи получили копии, а Варн лишился права отдавать приказы на шахте. Имя Миры читалось ясно. Оррик повесил свисток у дверей: теперь, если снизу подадут сигнал, смену остановят сразу.',
   },
 ];
-const STORY_IDS = new Set(FLASHBACKS.map(({ id }) => id));
-
-const countOf = (value, fallback = 0, cap = Number.MAX_SAFE_INTEGER) =>
-  Number.isFinite(value) ? Math.max(0, Math.min(cap, Math.floor(value))) : fallback;
+const ST = Array.isArray(DATA.STORY) ? DATA.STORY : [];
+const EPILOGUE = DATA.EPILOGUE || { id: "ash-council-epilogue", title: "Открытый архив", text: "Имена вернулись в список смены." };
+const LEGACY_EPILOGUE = DATA.LEGACY_EPILOGUE || FLASHBACKS.at(-1);
+const ESCROW = [600, 800, 1000, 1200, 1400, 1600, 1800, 2000, 2200, 2400, 3000];
+const ZONES = new Set(ST.map((c) => c.id));
+const UPGRADE_BY_ID = new Map(UPGRADES.map((u) => [u.id, u]));
+const OBJECTIVES = new Map();
+const PANELS = new Map();
+const PANEL_IDS = new Set();
+const SCENES = new Map();
+const LEGACY_IDS = new Set(FLASHBACKS.map((s) => s.id));
+const alias = (t) => ({ combat: "enemy_defeated", kill: "enemy_defeated", "zone-enter": "visit" })[t] || t;
+const SITE = new Set(["interaction", "survey", "recovery", "talk", "deposit", "power", "collect", "repair", "install", "escort", "deliver"]);
+const EVIDENCE = new Set(["visit", "room", "enemy_defeated", "pulse_hit"]);
+const IN_WORLD = new Set([...SITE, ...EVIDENCE, "resource", "return"]);
+const KNOWN_GATES = new Set(["glass-cistern-relay", "root-fault-relay"]);
+const n = (v, fallback = 0, cap = Number.MAX_SAFE_INTEGER) => Number.isFinite(v)
+  ? Math.min(cap, Math.max(0, Math.floor(v))) : fallback;
 const add = (a, b) => Math.min(Number.MAX_SAFE_INTEGER, a + b);
-const sumCargo = (inventory) => RESOURCES.reduce((sum, { id }) => sum + inventory[id], 0);
-const format = (value) => value.toLocaleString('ru-RU');
-const readStory = (value) => new Set(Array.isArray(value) ? value.filter((id) => STORY_IDS.has(id)) : []);
+const sumCargo = (bag) => RESOURCES.reduce((total, { id }) => total + bag[id], 0);
+const fmt = (v) => v.toLocaleString("ru-RU");
+const arr = (v) => Array.isArray(v) ? v : [];
+const selected = (v, allowed) => new Set(arr(v).filter((id) => allowed.has(id)));
+const keySet = (v, limit) => new Set(arr(v).slice(0, limit).filter((k) => typeof k === "string" && k.length < 600));
+const no = (message) => ({ ok: false, message });
+const yes = (message) => ({ ok: true, autosave: true, ...(message ? { message } : {}) });
+const target = (o) => Math.max(1, n(o.target ?? o.count, 1, 99999));
+const required = (o) => o.optional !== true && o.required !== false;
+const siteOf = (e) => e.site || e.room || e.id;
+const itemOf = (e) => e.item || e.id;
+const idsOf = (o) => Array.isArray(o.sites) ? o.sites : Array.isArray(o.site) ? o.site : o.site ? [o.site] : [];
+const scenesOf = (c) => [...arr(c.scenes), ...(c.flashback
+  ? [{ ...c.flashback, when: "chapter-complete", required: true }] : [])];
+const zoneOf = (chapter, o) => o.zone ?? (IN_WORLD.has(alias(o.event)) ? chapter.id : "*");
+const gateOf = (o) => o.gate || (alias(o.event) === "power" && KNOWN_GATES.has(o.site) ? o.site : null);
+const sensorOf = (o) => o.sensor || o.requiresSensor || null;
+let validStory = ST.length === 11 && ZONES.size === ST.length;
+for (const chapter of ST) {
+  if (!arr(chapter.objectives).some(required) || !chapter.flashback?.id) validStory = false;
+  for (const o of arr(chapter.objectives)) {
+    if (!o.id || !o.event || OBJECTIVES.has(o.id)) validStory = false;
+    OBJECTIVES.set(o.id, o);
+    const panel = panelForObjective(o.id);
+    if (panel) {
+      if (!SITE.has(alias(o.event)) || PANEL_IDS.has(panel.id)) validStory = false;
+      PANELS.set(o.id, panel);
+      PANEL_IDS.add(panel.id);
+    }
+  }
+  for (const scene of scenesOf(chapter)) {
+    if (!scene.id || SCENES.has(scene.id)) validStory = false;
+    SCENES.set(scene.id, scene);
+  }
+}
+if (SCENES.has(EPILOGUE.id) || PANELS.size !== ST.length) validStory = false;
+SCENES.set(EPILOGUE.id, EPILOGUE);
+
+function proofKey(e) {
+  const type = alias(e.type);
+  if (type === "upgrade") return itemOf(e) ? JSON.stringify([type, itemOf(e), e.level]) : null;
+  if (!e.zone) return null;
+  const identity = type === "enemy_defeated" || type === "pulse_hit" ? e.enemyId || e.id
+    : type === "resource" ? (e.token ?? e.key) : siteOf(e);
+  if (identity == null) return null;
+  return JSON.stringify([type, e.zone, ...(type === "resource" ? [e.id] : []), identity]);
+}
+function plainProof(e) {
+  const data = { type: alias(e.type), zone: e.zone, site: siteOf(e), id: e.id, kind: e.kind, item: e.item, enemyId: e.enemyId };
+  return Object.fromEntries(Object.entries(data).filter(([, v]) => typeof v === "string" && v.length < 160));
+}
 
 class Campaign {
   constructor(savedCampaign = null) {
-    const saved = savedCampaign && typeof savedCampaign === 'object' ? savedCampaign : {};
-    const upgrades = Object.fromEntries(UPGRADES.map(({ id, costs }) => [
-      id, countOf(saved.upgrades?.[id], 0, costs.length),
-    ]));
-    const inventory = {};
+    const s = savedCampaign && typeof savedCampaign === "object" ? savedCampaign : {};
+    const old = s.version !== 2, inventory = {};
+    const upgrades = Object.fromEntries(UPGRADES.map(({ id, costs }) => [id, n(s.upgrades?.[id], 0, costs.length)]));
     let space = BAG[upgrades.bag];
     for (const { id } of RESOURCES) {
-      inventory[id] = countOf(saved.inventory?.[id], 0, space);
+      inventory[id] = n(s.inventory?.[id], 0, space);
       space -= inventory[id];
     }
-
     this.state = {
-      inventory,
-      upgrades,
-      coins: countOf(saved.coins),
-      totalEarned: Math.max(countOf(saved.coins), countOf(saved.totalEarned)),
-      roomsVisited: countOf(saved.roomsVisited),
-      deepest: countOf(saved.deepest),
-      enemiesDefeated: countOf(saved.enemiesDefeated),
-      collected: Object.fromEntries(RESOURCES.map(({ id }) => [
-        id, Math.max(inventory[id], countOf(saved.collected?.[id])),
-      ])),
-      mineNumber: Math.max(1, countOf(saved.mineNumber, 1)),
-      ended: saved.ended === true,
-      endlessLevel: saved.ended === true ? countOf(saved.endlessLevel) : 0,
+      inventory, upgrades, coins: n(s.coins), totalEarned: Math.max(n(s.coins), n(s.totalEarned)),
+      roomsVisited: n(s.roomsVisited), deepest: n(s.deepest), enemiesDefeated: n(s.enemiesDefeated),
+      collected: Object.fromEntries(RESOURCES.map(({ id }) => [id, Math.max(inventory[id], n(s.collected?.[id]))])),
+      mineNumber: Math.max(1, n(s.mineNumber, 1)), ended: s.ended === true,
+      endlessLevel: s.ended === true ? n(s.endlessLevel, 0, 999999) : 0,
     };
-    this.unlockedStory = readStory(saved.unlockedStory);
-    this.dismissedStory = readStory(saved.dismissedStory);
-    // The final scene belongs only to the owner of the company.
-    if (!this.state.ended) {
-      this.unlockedStory.delete('archive');
-      this.dismissedStory.delete('archive');
+    this.legacyOwner = this.state.ended && (old || s.legacyOwner === true);
+    this.legacyOpen = selected(old ? s.unlockedStory : s.legacyOpen, LEGACY_IDS);
+    this.legacySeen = selected(old ? s.dismissedStory : s.legacySeen, LEGACY_IDS);
+    for (const id of this.legacySeen) this.legacyOpen.add(id);
+    if (this.legacyOwner) this.legacyOpen.add("archive");
+    if (!this.state.ended) { this.legacyOpen.delete("archive"); this.legacySeen.delete("archive"); }
+    const ledger = old ? {} : s.story || {};
+    this.progress = Object.fromEntries([...OBJECTIVES].map(([id, o]) => [id, n(ledger.progress?.[id], 0, target(o))]));
+    this.seen = selected(ledger.seen, SCENES);
+    this.visited = selected(ledger.visited, ZONES);
+    this.consumed = keySet(ledger.consumed, 8192);
+    this.solvedPanels = selected(ledger.solvedPanels, PANEL_IDS);
+    // Earlier payloads must not bypass a newly added panel just because its
+    // physical interaction was previously recorded.
+    for (const chapter of ST) for (const o of chapter.objectives || []) {
+      const panel = PANELS.get(o.id);
+      if (!panel || !this.progress[o.id] || this.solvedPanels.has(panel.id)) continue;
+      this.progress[o.id] = 0;
+      for (const site of idsOf(o)) this.consumed.delete(proofKey({ type: o.event, zone: zoneOf(chapter, o), site }));
     }
-    this.updateStory();
+    this.lootKeys = keySet(ledger.lootKeys, 4096);
+    this.proofs = new Map();
+    for (const record of arr(ledger.proofs).slice(0, 1024)) {
+      if (!record || !EVIDENCE.has(alias(record.type)) || !ZONES.has(record.zone)) continue;
+      const e = plainProof(record), key = proofKey(e);
+      if (key) this.proofs.set(key, e);
+    }
+    this.closed = new Set();
+    this._settle(false);
+    // A non-legacy ownership flag must have the matching completed ledger.
+    // An old company's owner instead keeps the original career and archive.
+    if (this.state.ended && !this.legacyOwner && !this._ready()) {
+      this.state.ended = false;
+      this.state.endlessLevel = 0;
+      this.seen.delete(EPILOGUE.id);
+    }
+  }
+
+  _chapter() { return ST[this.closed.size] || null; }
+  _done(o) {
+    const panel = PANELS.get(o.id);
+    return this.progress[o.id] >= target(o) && (!panel || this.solvedPanels.has(panel.id));
+  }
+  _workDone(c) { return arr(c.objectives).filter(required).every((o) => this._done(o)); }
+  _task(c = this._chapter()) { return c?.objectives?.find((o) => required(o) && !this._done(o)) || null; }
+  _revealed(scene, c) {
+    const when = scene.when || "chapter-complete";
+    if (["zone-enter", "visit", "chapter-start"].includes(when)) return this.visited.has(c.id);
+    if (when === "chapter-complete") return this._workDone(c);
+    if (typeof when === "string" && when.startsWith("objective:")) {
+      const o = c.objectives.find((o) => o.id === when.slice(10));
+      return !!o && this._done(o);
+    }
+    return false;
+  }
+  _pending(c = this._chapter()) {
+    return c ? scenesOf(c).find((s) => required(s) && !this.seen.has(s.id) && this._revealed(s, c)) || null : null;
+  }
+  _memoriesDone(c) { return scenesOf(c).filter(required).every((s) => this.seen.has(s.id) && this._revealed(s, c)); }
+  _escrow() {
+    return ST.reduce((sum, c, i) => this.closed.has(c.id) ? sum + n(c.reward?.escrow, ESCROW[i], COMPANY_PRICE) : sum, 0);
+  }
+  _ready() {
+    return validStory && this.closed.size === ST.length && this._escrow() >= COMPANY_PRICE &&
+      ST.every((c) => this._workDone(c) && this._memoriesDone(c));
+  }
+  _cargo() {
+    const active = new Map();
+    for (const c of ST) for (const o of c.objectives || []) {
+      if (!this._done(o)) continue;
+      if (o.carry?.id) active.set(o.carry.id, {
+        id: o.carry.id, label: o.carry.label || o.carry.id,
+        pace: Math.max(0.45, Math.min(1, Number(o.carry.pace) || 0.65)),
+      });
+      if (typeof o.deliver === "string") active.delete(o.deliver);
+    }
+    return [...active.values()];
+  }
+  _gates() {
+    return [...new Set(ST.flatMap((c) => (c.objectives || []).filter((o) => this._done(o) && gateOf(o))
+      .map(gateOf)))];
+  }
+  _reward(c, pay) {
+    if (pay && c.reward?.coins) {
+      this.state.coins = add(this.state.coins, n(c.reward.coins));
+      this.state.totalEarned = add(this.state.totalEarned, n(c.reward.coins));
+    }
+    for (const [id, level] of Object.entries(c.reward?.tools || {})) {
+      const u = UPGRADE_BY_ID.get(id);
+      if (u) this.state.upgrades[id] = Math.max(this.state.upgrades[id], n(level, 0, u.costs.length));
+    }
+  }
+  _matches(c, o, e) {
+    const ids = idsOf(o), zone = zoneOf(c, o);
+    return alias(o.event) === alias(e.type) && (zone === "*" || zone === e.zone)
+      && (!ids.length || ids.some((id) => id === siteOf(e) || id === e.enemyId || id === e.id))
+      && (o.kind == null || o.kind === (e.kind || e.id)) && (o.item == null || o.item === itemOf(e));
+  }
+  _apply(c, o, e) {
+    if (!this._matches(c, o, e)) return null;
+    const type = alias(e.type);
+    const key = proofKey(e);
+    if ((IN_WORLD.has(type) || o.uniqueBy) && !key || key && this.consumed.has(key)) return null;
+    const panel = PANELS.get(o.id);
+    if (panel && (e.panelProof !== panel.id || !validateInvestigation(panel.id, e.panelSolution))) {
+      return no("Сначала собери схему или восстанови порядок улик.");
+    }
+    if (sensorOf(o) && e.sensorReady !== true) return no("Дождись, пока датчик подтвердит работу механизма.");
+    if (o.deliver && !this._cargo().some((entry) => entry.id === o.deliver)) return no("Сначала забери именной груз.");
+    if (type === "deposit" && RESOURCE_IDS.has(o.item)) {
+      const units = Math.max(1, n(o.amount ?? o.units, 1));
+      if (this.state.inventory[o.item] < units) {
+        const label = RESOURCES.find((r) => r.id === o.item).label;
+        return no("Для сдачи нужно «" + label + "»: " + fmt(units) + " ед.");
+      }
+      this.state.inventory[o.item] -= units;
+    }
+    const prev = this.progress[o.id] || 0;
+    const delta = ["resource", "sale", "depth"].includes(type) ? n(e.count ?? e.depth, 1) : 1;
+    const current = Math.min(target(o), type === "upgrade" ? Math.max(prev, n(e.level)) : prev + delta);
+    if (current <= prev) return null;
+    if (key) this.consumed.add(key);
+    if (panel) this.solvedPanels.add(panel.id);
+    this.progress[o.id] = current;
+    return yes(current >= target(o) ? "Выполнено: " + o.label : null);
+  }
+  _settle(pay = true) {
+    // Evidence can be found early, but each physical identity can finish only one task.
+    let changed = false;
+    for (let i = 0; i < ST.length + OBJECTIVES.size + 2; i++) {
+      const c = this._chapter();
+      if (!c || this._pending(c)) break;
+      const o = this._task(c);
+      if (o) {
+        let update;
+        if (alias(o.event) === "upgrade" && UPGRADE_BY_ID.has(o.item) && this.state.upgrades[o.item] >= target(o)) {
+          update = this._apply(c, o, { type: "upgrade", item: o.item, level: this.state.upgrades[o.item] });
+        } else if (EVIDENCE.has(alias(o.event)) && o.strict !== true) {
+          for (const proof of this.proofs.values()) {
+            update = this._apply(c, o, proof);
+            if (update?.ok) break;
+          }
+        }
+        if (!update?.ok) break;
+        changed = true;
+        continue;
+      }
+      if (!this._memoriesDone(c)) break;
+      this.closed.add(c.id);
+      this._reward(c, pay);
+      changed = true;
+    }
+    return changed;
   }
 
   getStats() {
     const { drill, bag, pulse, recall, armor } = this.state.upgrades;
+    const chapter = this._chapter(), task = this._task(chapter);
     return {
-      drillPower: DRILL[drill],
-      maxHp: HP[armor],
-      bagCapacity: BAG[bag],
-      pulseLevel: pulse,
-      pulseCooldown: PULSE_COOLDOWN[pulse],
-      recallLevel: recall,
+      drillPower: DRILL[drill], bagCapacity: BAG[bag], maxHp: HP[armor],
+      pulseLevel: pulse, pulseCooldown: PULSE_COOLDOWN[pulse], recallLevel: recall,
+      carrySpeed: this._cargo().reduce((pace, cargo) => Math.min(pace, cargo.pace), 1),
+      pulseQuestZone: task && alias(task.event) === "pulse_hit" ? zoneOf(chapter, task) : null,
     };
   }
-
   currentFlashback() {
-    const scene = this.state.ended
-      ? FLASHBACKS[FLASHBACKS.length - 1]
-      : FLASHBACKS.find(({ id }) => this.unlockedStory.has(id) && !this.dismissedStory.has(id));
-    return scene && !this.dismissedStory.has(scene.id) ? { ...scene } : null;
+    const s = this._pending() || (this.state.ended && !this.legacyOwner && !this.seen.has(EPILOGUE.id) ? EPILOGUE : null);
+    return s ? { ...s, required: true } : null;
   }
-
-  updateStory() {
-    const state = this.state;
-    const found = this.unlockedStory;
-    const previousSize = found.size;
-    if (state.totalEarned > 0) found.add('whistle');
-    if (
-      found.has('whistle') &&
-      (state.roomsVisited > 0 || state.collected.ember > 0 || state.deepest >= 110 || state.totalEarned >= 300)
-    ) found.add('chalk');
-    if (
-      found.has('chalk') &&
-      (state.collected.relic > 0 || state.deepest >= 250 || state.totalEarned >= 800)
-    ) found.add('carbon');
-    if (state.coins >= COMPANY_PRICE) found.add('signature');
-    if (state.ended) found.add('archive');
-    return found.size !== previousSize;
+  unlockedSites() {
+    const open = new Set(ST.slice(0, this.closed.size + 1).map((c) => c.id));
+    if (!open.size) open.add("lift-town");
+    for (const c of ST.slice(0, this.closed.size)) {
+      for (const id of [c.unlockZone, ...arr(c.reward?.unlocks)]) if (ZONES.has(id)) open.add(id);
+    }
+    return [...open];
+  }
+  canTravel(id) { return this.unlockedSites().includes(id); }
+  _archive() {
+    const entries = FLASHBACKS.filter((s) => this.legacyOpen.has(s.id)).map((s) => ({
+      ...(s.id === "archive" && this.legacyOwner ? LEGACY_EPILOGUE : s),
+      legacy: true, unlocked: true, seen: this.legacySeen.has(s.id),
+    }));
+    for (const c of ST.slice(0, this.closed.size + 1)) {
+      for (const s of scenesOf(c)) {
+        if (this._revealed(s, c)) entries.push({ ...s, unlocked: true, seen: this.seen.has(s.id) });
+      }
+    }
+    if (this.state.ended && !this.legacyOwner) entries.push({ ...EPILOGUE, unlocked: true, seen: this.seen.has(EPILOGUE.id) });
+    return entries;
   }
 
   getView() {
-    const state = this.state;
-    const { coins, totalEarned, mineNumber, ended, endlessLevel, inventory, upgrades } = state;
-    const { bagCapacity } = this.getStats();
-    const bagUsed = sumCargo(inventory);
-    const flashback = this.currentFlashback();
-    const canNextMine = bagUsed === 0 && (!ended || endlessLevel > 0);
+    const { inventory, upgrades, coins, totalEarned, mineNumber, ended, endlessLevel } = this.state;
+    const bagCapacity = BAG[upgrades.bag], bagUsed = sumCargo(inventory), flashback = this.currentFlashback();
+    const active = this._chapter(), task = this._task(active), escrow = this._escrow(), completed = this._ready();
+    const needsFinale = ended && !this.legacyOwner && endlessLevel === 0;
+    const unlockedSites = this.unlockedSites(), cargo = this._cargo(), openGates = this._gates();
     const canStartEndless = ended && endlessLevel === 0 && bagUsed === 0 && !flashback;
-    const canBuyCompany = !ended && coins >= COMPANY_PRICE && bagUsed === 0;
-    let chapter;
-    let objective;
-
-    if (endlessLevel > 0) {
-      chapter = 'Бесконечные штреки';
-      objective = `Штрек ${format(endlessLevel)}. Добывай руду и улучшай снаряжение. Следующая шахта опаснее.`;
-    } else if (ended) {
-      chapter = 'Эпилог · Открытый архив';
-      objective = 'Дело Миры раскрыто. Можешь закончить историю или спуститься в новые штреки.';
-    } else if (coins >= COMPANY_PRICE) {
-      chapter = 'Глава IV · Подпись';
-      objective = bagUsed > 0
-        ? 'Сначала продай груз, затем выкупи контрольный пакет.'
-        : `${format(COMPANY_PRICE)} монет собрано. Выкупи контрольный пакет и открой архив.`;
-    } else if (this.unlockedStory.has('carbon')) {
-      chapter = 'Глава III · Второй экземпляр';
-      objective = `До контрольного пакета ещё ${format(COMPANY_PRICE - coins)} монет. Архив не откроется без выкупа.`;
-    } else if (this.unlockedStory.has('chalk')) {
-      chapter = 'Глава II · Красный крест';
-      const nextDrill = ['Улучши бур до II, чтобы добывать серебро.', 'Улучши бур до III, чтобы вскрыть жилы жар-руды.'][upgrades.drill];
-      objective = nextDrill ?? `Продолжай продавать руду. Контрольный пакет стоит ${format(COMPANY_PRICE)} монет.`;
-    } else {
-      chapter = 'Глава I · Свисток';
-      if (totalEarned === 0) {
-        objective = 'Добудь медь и вернись на поверхность, чтобы продать первый груз.';
-      } else if (upgrades.drill === 0) {
-        objective = 'Поставь бур II за 110 монет, чтобы добывать серебро.';
-      } else {
-        objective = 'Поищи серебро ближе ко второму залу. Медь тоже можно продавать.';
-      }
-    }
-
-    if (!ended && coins < COMPANY_PRICE && bagUsed === bagCapacity) {
-      objective = 'Рюкзак полон. Поднимись на поверхность и продай груз.';
-    }
-
+    const canNextMine = ended && endlessLevel > 0 && bagUsed === 0 && !flashback;
+    const canBuyCompany = !ended && completed && bagUsed === 0 && !flashback;
+    const buyBlockedReason = ended ? "Контрольный пакет уже у тебя." : !completed
+      ? "Закрой все задачи и обязательные воспоминания. Главы: " + this.closed.size + "/" + ST.length + "."
+      : bagUsed ? "Сначала продай обычный груз." : "";
+    const chapter = active?.title || (needsFinale ? "Эпилог · Открытый архив"
+      : endlessLevel > 0 ? "Бесконечные штреки" : "Контрольный пакет");
+    const objective = flashback ? "Прочитай обязательное воспоминание." : task?.label ||
+      (canBuyCompany ? "Фонд собран. Подпиши выкуп у мастерской." : endlessLevel > 0
+        ? "Следующий бесконечный штрек опаснее." : needsFinale ? "Архив открыт."
+        : this.legacyOwner && completed ? "Архивное расследование завершено. Ранее выкупленный пакет остаётся у тебя." : buyBlockedReason);
+    const sites = task ? idsOf(task).filter((site) => !this.consumed.has(proofKey({ type: task.event, zone: zoneOf(active, task), site }))) : [];
+    const storyInteraction = task && !flashback && SITE.has(alias(task.event)) && sites.length ? {
+      event: task.event, zone: zoneOf(active, task), site: sites[0], sites, label: task.label,
+      objectiveId: task.id, panelId: PANELS.get(task.id)?.id || null,
+      hint: task.hint, kind: task.kind, item: task.item, gate: gateOf(task), sensor: sensorOf(task),
+    } : null;
+    const objectives = (active?.objectives || []).map((o) => {
+      const current = this.progress[o.id] || 0, done = this._done(o);
+      return { id: o.id, label: o.label, hint: o.hint, zone: zoneOf(active, o), site: o.site, sites: idsOf(o),
+        event: o.event, kind: o.kind, current, progress: current, target: target(o), done, completed: done,
+        active: o.id === task?.id, optional: !required(o) };
+    });
+    const activeObjective = objectives.find((o) => o.active) || null;
+    const storyLog = {
+      chapter, chapterId: active?.id || null, summary: active?.summary || "", objectives, activeObjective,
+      chapterIndex: Math.min(this.closed.size + 1, ST.length), chaptersDone: this.closed.size, totalChapters: ST.length,
+      completed, archive: this._archive(), buyBlockedReason, cargo, nextScene: flashback,
+      restoreArchive: this.legacyOwner, unlockedSites, mandatoryTotal: [...OBJECTIVES.values()].filter(required).length,
+      panelsDone: this.solvedPanels.size, panelsTotal: PANELS.size,
+    };
     return {
-      coins, goal: COMPANY_PRICE, totalEarned, bagUsed, bagCapacity,
-      inventory: RESOURCES.map((resource) => ({ ...resource, count: inventory[resource.id] })),
+      coins, goal: COMPANY_PRICE, companyPrice: COMPANY_PRICE, escrow, escrowSpent: ended && !this.legacyOwner ? COMPANY_PRICE : 0,
+      totalEarned, bagUsed, bagCapacity, inventory: RESOURCES.map((r) => ({ ...r, count: inventory[r.id] })),
       upgrades: UPGRADES.map(({ id, label, base, costs, describe }) => ({
         id, label, level: base + upgrades[id], max: base + costs.length,
         cost: costs[upgrades[id]] ?? 0, description: describe(upgrades[id]),
       })),
-      chapter, objective, flashback, ended, endlessLevel, mineNumber, canNextMine, canStartEndless, canBuyCompany,
-      goalDescription: 'Контрольный пакет товарищества «Штольни Варна» даёт право открыть архив.',
-      mineDescription: endlessLevel > 0
-        ? 'Следующая бесконечная шахта будет опаснее. Деньги и снаряжение останутся.'
-        : 'Начать новую шахту можно на поверхности с пустым рюкзаком. Прогресс останется.',
+      chapter, objective, flashback, ended, endlessLevel, mineNumber, needsFinale,
+      canNextMine, canStartEndless, canBuyCompany, buyBlockedReason,
+      companyNote: buyBlockedReason || "К оплате из проектного фонда: " + fmt(COMPANY_PRICE) + ".",
+      goalDescription: "Фонд начисляется за проекты после прочтения воспоминаний. Продажа руды пополняет кошелёк.",
+      mineDescription: "Новая бесконечная шахта: сохраняются монеты, снаряжение и расследование.",
+      storyLog, activeObjective, unlockedSites, interactionIds: storyInteraction?.sites || [], storyInteraction, storyCargo: cargo, openGates,
     };
   }
 
-  handle(event) {
-    if (!event || typeof event !== 'object') return null;
-    const state = this.state;
-    if (Number.isFinite(event.depth)) state.deepest = Math.max(state.deepest, countOf(event.depth));
+  handle(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const type = alias(raw.type), state = this.state;
+    let e = raw, result = null, saved = false;
+    if (Number.isFinite(raw.depth)) state.deepest = Math.max(state.deepest, n(raw.depth));
+    if (type === "resource") {
+      const id = raw.id, count = n(raw.count, 1), key = proofKey(raw);
+      if (!RESOURCE_IDS.has(id) || count <= 0 || (key && this.lootKeys.has(key))) return { ok: false, accepted: 0 };
+      const space = BAG[state.upgrades.bag] - sumCargo(state.inventory), accepted = Math.min(count, space);
+      if (accepted <= 0) return { ...no("Рюкзак полон. Продай груз на станции."), accepted: 0 };
+      if (key) {
+        this.lootKeys.add(key);
+        if (this.lootKeys.size > 4096) this.lootKeys.delete(this.lootKeys.values().next().value);
+      }
+      state.inventory[id] += accepted;
+      state.collected[id] = add(state.collected[id], accepted);
+      e = { ...raw, count: accepted };
+      result = { ...yes(accepted === space ? "Рюкзак полон. Пора на станцию." : null), accepted };
+    } else if (type === "death") {
+      const used = sumCargo(state.inventory), lost = used >= 2 ? Math.max(1, Math.floor(used * 0.4)) : 0;
+      let remaining = lost;
+      for (const { id } of RESOURCES) {
+        const units = Math.min(remaining, state.inventory[id]);
+        state.inventory[id] -= units;
+        remaining -= units;
+      }
+      return yes((lost ? "Ты снова на станции. Потеряно " + lost + " из " + used + " ед. руды, деньги целы."
+        : "Ты снова на станции. Груз и деньги целы.") + (this._cargo().length ? " Именной груз и улики сохранены." : ""));
+    } else if (type === "visit" && !this.canTravel(raw.zone)) return no("Станция откроется после предыдущего проекта.");
 
-    switch (event.type) {
-      case 'resource': {
-        const { id } = event;
-        if (!RESOURCE_IDS.has(id)) return { ok: false, accepted: 0 };
-        const wanted = event.count === undefined ? 1 : countOf(event.count);
-        if (wanted === 0) return { ok: false, accepted: 0 };
-        const space = this.getStats().bagCapacity - sumCargo(state.inventory);
-        const accepted = Math.min(wanted, space);
-        if (accepted === 0) {
-          return { ok: false, accepted: 0, message: 'Рюкзак полон. Продай груз на поверхности.' };
-        }
-        state.inventory[id] += accepted;
-        state.collected[id] = add(state.collected[id], accepted);
-        this.updateStory();
-        return {
-          ok: true, accepted, autosave: true,
-          ...(accepted === space ? { message: 'Рюкзак полон. Пора на поверхность.' } : {}),
-        };
-      }
-      case 'enemy_defeated':
-        state.enemiesDefeated = add(state.enemiesDefeated, 1);
-        return this.updateStory() ? { autosave: true } : null;
-      case 'room':
-        state.roomsVisited = add(state.roomsVisited, 1);
-        return this.updateStory() ? { autosave: true } : null;
-      case 'depth':
-        return this.updateStory() ? { autosave: true } : null;
-      case 'death': {
-        const used = sumCargo(state.inventory);
-        const losses = used >= 2 ? Math.max(1, Math.floor(used * 0.4)) : 0;
-        let remaining = losses;
-        // The common ore goes first; a hard-won relic is the last thing we drop.
-        for (const { id } of RESOURCES) {
-          const lost = Math.min(remaining, state.inventory[id]);
-          state.inventory[id] -= lost;
-          remaining -= lost;
-        }
-        this.updateStory();
-        return {
-          ok: true, autosave: true,
-          message: losses > 0
-            ? `Ты снова на поверхности. Потеряно ${losses} из ${used} ед. груза, деньги целы.`
-            : 'Ты снова на поверхности. Груз и деньги целы.',
-        };
-      }
-      default:
-        return null;
+    const access = !IN_WORLD.has(type) || raw.zone == null || this.canTravel(raw.zone);
+    if (access && EVIDENCE.has(type)) {
+      const proof = plainProof(raw), key = proofKey(proof), known = ZONES.has(proof.zone);
+      const fresh = !key || !known || !this.proofs.has(key);
+      if (fresh && key && known && this.proofs.size < 1024) { this.proofs.set(key, proof); saved = true; }
+      if (type === "visit" && known && !this.visited.has(proof.zone)) { this.visited.add(proof.zone); saved = true; }
+      if (fresh && type === "room") state.roomsVisited = add(state.roomsVisited, 1);
+      if (fresh && type === "enemy_defeated") state.enemiesDefeated = add(state.enemiesDefeated, 1);
     }
+    const c = this._chapter(), o = this._task(c);
+    let updated = access && c && o && !this._pending(c) ? this._apply(c, o, e) : null;
+    // Starter samples can naturally be mined on the way to the first named room.
+    // Put that physical ore toward its exact upcoming sample objective once.
+    if (!updated && access && type === "resource" && c && !this._pending(c)) {
+      const upcoming = c.objectives.find((candidate) => candidate !== o && !this._done(candidate) && this._matches(c, candidate, e));
+      if (upcoming) updated = this._apply(c, upcoming, e);
+    }
+    if (updated?.ok === false) return updated;
+    saved = this._settle() || saved;
+    if (result) {
+      if (!result.message && updated?.message) result.message = updated.message;
+      return result;
+    }
+    if (updated?.ok) return updated;
+    if (saved) return yes();
+    return SITE.has(type) ? no("Пока здесь нет активной задачи. Проверь журнал.") : null;
   }
 
-  action(type, id) {
-    const state = this.state;
-    const no = (message) => ({ ok: false, message });
-    const saved = (message, extra = {}) => ({ ok: true, message, autosave: true, ...extra });
-
+  action(type, id, context = {}) {
+    const s = this.state;
     switch (type) {
-      case 'sell-all': {
-        const price = RESOURCES.reduce((sum, resource) =>
-          sum + state.inventory[resource.id] * resource.price, 0);
-        if (price === 0) return no('Рюкзак пуст.');
-        for (const resource of RESOURCES) state.inventory[resource.id] = 0;
-        state.coins = add(state.coins, price);
-        state.totalEarned = add(state.totalEarned, price);
-        this.updateStory();
-        return saved(`Груз продан: +${format(price)} монет.`);
+      case "travel":
+        if (!this.canTravel(id)) return no("Станция откроется после предыдущего проекта.");
+        return this.currentFlashback() ? no("Сначала прочитай открытое воспоминание.") : { ok: true, siteId: id };
+      case "sell-all": {
+        const price = RESOURCES.reduce((sum, r) => sum + s.inventory[r.id] * r.price, 0);
+        if (!price) return no("Рюкзак пуст.");
+        for (const { id } of RESOURCES) s.inventory[id] = 0;
+        s.coins = add(s.coins, price);
+        s.totalEarned = add(s.totalEarned, price);
+        this.handle({ type: "sale", zone: context?.zone, count: price });
+        return yes("Груз продан: +" + fmt(price) + " монет.");
       }
-      case 'buy': {
-        const upgrade = UPGRADES.find((option) => option.id === id);
-        if (!upgrade) return no('Такого улучшения нет.');
-        const step = state.upgrades[id];
-        const cost = upgrade.costs[step];
-        if (cost === undefined) return no(`«${upgrade.label}» уже на максимуме.`);
-        if (cost > state.coins) {
-          return no(`На «${upgrade.label}» не хватает ${format(cost - state.coins)} монет.`);
-        }
-        state.coins -= cost;
-        state.upgrades[id] = step + 1;
-        return saved(`«${upgrade.label}»: уровень ${upgrade.base + step + 1}.`);
+      case "buy": {
+        const u = UPGRADE_BY_ID.get(id);
+        if (!u) return no("Такого улучшения нет.");
+        const level = s.upgrades[id], cost = u.costs[level];
+        if (cost === undefined) return no("«" + u.label + "» уже на максимуме.");
+        if (cost > s.coins) return no("На «" + u.label + "» не хватает " + fmt(cost - s.coins) + " монет.");
+        s.coins -= cost; s.upgrades[id]++;
+        this.handle({ type: "upgrade", zone: context?.zone, item: id, id, level: s.upgrades[id] });
+        return yes("«" + u.label + "»: уровень " + (u.base + s.upgrades[id]) + ".");
       }
-      case 'buy-company':
-        if (state.ended) return no('Контрольный пакет уже у тебя.');
-        if (sumCargo(state.inventory) > 0) return no('Сначала продай груз.');
-        if (state.coins < COMPANY_PRICE) {
-          return no(`До выкупа не хватает ${format(COMPANY_PRICE - state.coins)} монет.`);
-        }
-        state.coins -= COMPANY_PRICE;
-        state.ended = true;
-        this.updateStory();
-        return saved('Контрольный пакет выкуплен. Архив открыт.');
-      case 'dismiss-flashback': {
-        const flashback = this.currentFlashback();
-        if (!flashback) return { ok: false };
-        this.dismissedStory.add(flashback.id);
-        return { ok: true, autosave: true };
+      case "buy-company":
+        if (s.ended) return no("Контрольный пакет уже у тебя.");
+        if (!this._ready() || this.currentFlashback()) return no(this.getView().buyBlockedReason || "Прочитай последнее воспоминание.");
+        if (sumCargo(s.inventory) > 0) return no("Сначала продай груз.");
+        s.ended = true;
+        return yes("Пакет выкуплен из проектного фонда. Монеты за руду остались в кошельке.");
+      case "dismiss-flashback": {
+        const scene = this.currentFlashback();
+        if (!scene || id != null && scene.id !== id) return no("Это воспоминание ещё не открыто.");
+        this.seen.add(scene.id);
+        const previous = this.closed.size;
+        this._settle();
+        return yes(this.closed.size > previous ? "Проект закрыт. Открой следующую станцию в атласе." : null);
       }
-      case 'start-endless':
-        if (!state.ended) return no('Сначала выкупи контрольный пакет.');
-        if (state.endlessLevel > 0) return no('Бесконечные штреки уже открыты.');
-        if (this.currentFlashback()) return no('Сначала закрой последнюю запись.');
-        if (sumCargo(state.inventory) > 0) return no('Продай груз перед переходом в новую шахту.');
-        state.endlessLevel = 1;
-        state.mineNumber = add(state.mineNumber, 1);
-        return saved('Первый бесконечный штрек открыт.', { advanceWorld: true });
-      case 'next-mine':
-        if (state.ended && state.endlessLevel === 0) return no('Начни режим бесконечных штреков.');
-        if (sumCargo(state.inventory) > 0) return no('Продай груз перед переходом в новую шахту.');
-        state.mineNumber = add(state.mineNumber, 1);
-        if (state.endlessLevel > 0) {
-          state.endlessLevel = add(state.endlessLevel, 1);
-          return saved(`Открыт бесконечный штрек ${format(state.endlessLevel)}.`, { advanceWorld: true });
-        }
-        return saved('Открыта новая шахта. Монеты и снаряжение сохранены.', { advanceWorld: true });
+      case "start-endless":
+      case "next-mine":
+        if (!s.ended) return no("Сначала выкупи контрольный пакет.");
+        if (type === "start-endless" && s.endlessLevel > 0) return no("Бесконечные штреки уже открыты.");
+        if (type === "next-mine" && s.endlessLevel < 1) return no("Сначала открой бесконечные штреки.");
+        if (this.currentFlashback()) return no("Сначала прочитай открытую запись.");
+        if (sumCargo(s.inventory) > 0) return no("Продай груз перед переходом.");
+        s.endlessLevel = Math.min(999999, s.endlessLevel + 1);
+        s.mineNumber = add(s.mineNumber, 1);
+        return { ...yes("Открыт бесконечный штрек " + fmt(s.endlessLevel) + "."), advanceWorld: true };
       default:
-        return no('Неизвестное действие.');
+        return no("Неизвестное действие.");
     }
   }
 
   serialize() {
-    const state = this.state;
+    const s = this.state;
     return {
-      version: 1,
-      ...state,
-      inventory: { ...state.inventory },
-      upgrades: { ...state.upgrades },
-      collected: { ...state.collected },
-      unlockedStory: [...this.unlockedStory],
-      dismissedStory: [...this.dismissedStory],
+      version: 2, ...s, inventory: { ...s.inventory }, upgrades: { ...s.upgrades }, collected: { ...s.collected },
+      legacyOwner: this.legacyOwner, legacyOpen: [...this.legacyOpen], legacySeen: [...this.legacySeen],
+      story: {
+        progress: { ...this.progress }, seen: [...this.seen], visited: [...this.visited],
+        consumed: [...this.consumed], proofs: [...this.proofs.values()], lootKeys: [...this.lootKeys],
+        solvedPanels: [...this.solvedPanels],
+      },
     };
   }
 }
 
 return { Campaign };
 })();
-modules.ui = (() => {
+modules["ui"] = (() => {
 // Interface, input and original code-drawn pixel art for Пепельный штрек.
 const CLAMP = (n, a, b) => Math.max(a, Math.min(b, n));
 const number = (n, fallback = 0) => Number.isFinite(n) ? n : fallback;
@@ -1695,13 +3435,32 @@ const SCENE_LABELS = {
   reset: ['СВЯЗЬ / АРХИВ', 'Сбросить сохранение?'],
   flashback: ['АРХИВ / ФРАГМЕНТ', 'Воспоминание'],
   finale: ['ЛИЦЕНЗИЯ / ВЫКУПЛЕНА', 'Шахта теперь твоя'],
-  help: ['ПРОТОКОЛ / СПУСК', 'Управление']
+  help: ['ПРОТОКОЛ / СПУСК', 'Управление'],
+  atlas: ['НАВИГАЦИЯ / АШ–01', 'Атлас планеты'],
+  journal: ['РАССЛЕДОВАНИЕ / АРХИВ', 'Журнал улик']
 };
 const ORE_COLORS = {
   coal: '#9d8aa1', copper: '#df8a67', silver: '#a0cce7', relic: '#a6e7c7', ember: '#f0a461',
   crystal: '#a6e7c7', quartz: '#a0cce7', iron: '#d9a487', amber: '#f0b873'
 };
 
+const PLANET_COLOR = { coal:'#c48771', ash:'#cfa98e', glass:'#70c5cc', echo:'#b8a5e5',
+  root:'#96bd91', iron:'#e29b7f', frost:'#a4d6e9', brine:'#a8d6ba',
+  shaft:'#e0929d', archive:'#c2a0d3', council:'#ebcd8f' };
+const PLANET_CAPTION = {
+  coal:'Транспортный узел старой шахты. У подъёмника можно сдать груз и пополнить снаряжение.',
+  ash:'Сухая равнина под ветром. Тонкие жилы видны прямо у поверхности.',
+  glass:'Холодные цистерны с зеркальной водой и затопленными камерами.',
+  echo:'Резонансный камень, двойные галереи и скальные своды.',
+  root:'Сплетённые корни проникают сквозь разломы и обросшие полости.',
+  iron:'Ржавые жилы и старые опоры грузовой ветки.',
+  frost:'Синий иней на стенах, заброшенные склады и холодные пустоты.',
+  brine:'Зеленоватые соляные камеры, отстойники и старые насосы.',
+  shaft:'Глубокая промышленная выработка с чёрными провалами и жаром.',
+  archive:'Хранилище под просевшей породой и коридоры забытых записей.',
+  council:'Каменный шпиль над общинными залами и последними воротами.'
+};
+const needsFinale = (c) => c?.needsFinale ?? Boolean(c?.ended && !c?.endlessLevel);
 const sprites = {
   player: {
     palette: { k: '#18151d', h: '#e79952', l: '#ffce81', m: '#a5553f', b: '#38303d', c: '#9ae6d5', s: '#634b50', f: '#be8765', r: '#e3aa61', v: '#c96746' },
@@ -1757,13 +3516,51 @@ const sprites = {
   }
 };
 
+// Stencils are painted in logical pixels; no sprites are downloaded.
+const VARIANT_ROWS = {
+  shell: [
+    '.....k..k.....','....krkkrk....','..krrfrfrsk...','.kffrsorrsfk..',
+    'krsosfxrfoxsk.','kssrrkxrrrrsk.','.kkkssssskkk..','..kkkbbkkk....',
+    '..kk.k..k.kk..','.kk...kk...kk.'
+  ],
+  crystal: [
+    '......c.....','.....cda....','....cdeda...','...cdedca...',
+    '..kdedcbak..','.adeccfbbk..','..kddcfbak..','...kdcbk....',
+    '....kca.....','..f..k...f..','.......b....','............','.....f......'
+  ],
+  sentinel: [
+    '..kk..kkkkk..kk...','..kdk.kcddk.kdk...','..kdkkcfggkkddk...',
+    '..kbbkbcfgkkcbk...','...kkkkdckkkk.....','..kcckkhhkkcck....',
+    '.kddckbrrbkcddk...','.kddkcbrgckcddk...','.kbahkbgrkhabbk...',
+    '..kahkbbcakbhk....','...kkbcabbakk.....','....kcbcbak.......',
+    '...kddckaabk......','...kcdckacckk.....','...kbhhkkbbck.....',
+    '..kaahk.kcbdk.....','..kabkk.kcbbkk....','..kkkkk.kkkkkk....'
+  ]
+};
+function alternateSprite(kind, biome, boss) {
+  if (kind === 'player') return '';
+  if (kind === 'brute' && (boss || ['archive','council','iron','shaft','relic'].includes(biome))) return 'sentinel';
+  if (kind === 'crawler' && ['glass','root','frost','brine','water'].includes(biome)) return 'shell';
+  if (kind === 'wisp' && ['glass','echo','frost','archive','relic','council'].includes(biome)) return 'crystal';
+  return '';
+}
+function spriteTone(kind, biome, base, boss) {
+  const accent = boss ? '#ffb36f' : PLANET_COLOR[biome] || (biome === 'water' ? PLANET_COLOR.glass : biome === 'lava' ? PLANET_COLOR.iron : PLANET_COLOR.coal);
+  if (kind === 'player') return {...base,c:accent,v:biome==='frost' ? '#4d879c' : base.v};
+  if (kind === 'crawler') return {...base,f:accent,x:boss?'#fff2c1':base.x};
+  if (kind === 'wisp') return {...base,d:accent,e:boss?'#ffebbe':base.e};
+  return {...base,g:accent,f:boss?'#fff4b8':base.f};
+}
+
 const spriteCache = new Map();
-function getSprite(kind, step) {
-  const key = kind + '/' + step;
+function getSprite(kind, step, biome, boss) {
+  const key = [kind,step,biome,boss].join('/');
   if (spriteCache.has(key)) return spriteCache.get(key);
   const design = sprites[kind];
-  const rows = design.rows.slice();
-  if (step && design.step) {
+  const variant = alternateSprite(kind,biome,boss);
+  const rows = (VARIANT_ROWS[variant] || design.rows).slice();
+  const palette = spriteTone(kind,biome,design.palette,boss);
+  if (step && design.step && !variant) {
     const legs = design.step[step - 1];
     rows.splice(rows.length - legs.length, legs.length, ...legs);
   }
@@ -1773,7 +3570,7 @@ function getSprite(kind, step) {
   const bitmap = buffer.getContext('2d');
   for (let y = 0; y < rows.length; y++) {
     for (let x = 0; x < rows[y].length; x++) {
-      const color = design.palette[rows[y][x]];
+      const color = palette[rows[y][x]];
       if (!color) continue;
       bitmap.fillStyle = color;
       bitmap.fillRect(x, y, 1, 1);
@@ -1783,13 +3580,14 @@ function getSprite(kind, step) {
   return buffer;
 }
 
-function renderSprite(ctx, entity, px, py, tick, reduced) {
+function renderSprite(ctx, entity, px, py, tick, reduced, biome) {
   const kind = entity.kind || entity.type;
   if (!sprites[kind]) return;
   const ix = Math.floor(number(tick) / 8);
   const animated = kind === 'wisp' || (Math.abs(number(entity.vx)) > .06 && entity.grounded !== false);
   const step = (!reduced && animated) ? (ix % 2) + 1 : 0;
-  const art = getSprite(kind, step);
+  const boss = Boolean(entity.storyBoss);
+  const art = getSprite(kind, step, biome || entity.biome || 'coal', boss);
   const ew = number(entity.w, art.width);
   const eh = number(entity.h, art.height);
   const dw = Math.max(art.width - 2, Math.round(ew + (kind === 'player' ? 2 : 1)));
@@ -1803,6 +3601,11 @@ function renderSprite(ctx, entity, px, py, tick, reduced) {
   ctx.translate(x + (flip ? dw : 0), y);
   if (flip) ctx.scale(-1, 1);
   ctx.drawImage(art, 0, 0, dw, dh);
+  if (boss) {
+    ctx.fillStyle = '#ffb36f';
+    ctx.fillRect(Math.floor(dw / 2) - 2, -2, 5, 1);
+    ctx.fillRect(Math.floor(dw / 2), -4, 1, 2);
+  }
   if (kind === 'player' && entity.drilling) {
     // The engine draws the drill at the actual aiming angle. This is the lamp on the sleeve.
     ctx.fillStyle = '#ffd395';
@@ -1835,15 +3638,15 @@ function fogSlope(ctx, w, y, scroll, salt, color) {
   ctx.fill();
 }
 const shaleTints = [[38, 27, 36], [33, 29, 41], [26, 28, 41], [39, 23, 40], [25, 20, 35]];
-function shaleColor(y) {
+function shaleColor(y, tone = [0,0,0]) {
   const band = CLAMP(y / 109, 0, shaleTints.length - 1);
   const i = Math.floor(band);
   const n = shaleTints[Math.min(i + 1, shaleTints.length - 1)];
   const p = band - i;
-  return 'rgb(' + shaleTints[i].map((v, k) => Math.round(v + p * (n[k] - v))).join(',') + ')';
+  return 'rgb(' + shaleTints[i].map((v, k) => Math.round(CLAMP(v + tone[k] + p * (n[k] - v),0,255))).join(',') + ')';
 }
 
-function drawStation(ctx, x, floor, motion) {
+function drawStation(ctx, x, floor, motion, accent) {
   const left = x - 14;
   const top = floor - 22;
   // Counter, support legs and a bright service lantern. Decorative, not terrain.
@@ -1867,7 +3670,7 @@ function drawStation(ctx, x, floor, motion) {
   stripe('#211823', 18, 13, 7, 9);
   stripe('#5b464c', 17, 11, 9, 2);
   stripe('#527970', 4, 5, 7, 4);
-  stripe('#b7e6cc', 5, 6, 5, 2);
+  stripe(accent || '#b7e6cc', 5, 6, 5, 2);
   stripe('#2c494a', 7, 6, 1, 1);
   stripe('#1a161d', 26, 8, 4, 6);
   stripe('#8e5448', 26, 10, 4, 3);
@@ -1878,55 +3681,140 @@ function drawStation(ctx, x, floor, motion) {
   stripe('#aa7859', 33, 20, 1, 2);
 }
 
+// sky top, haze, horizon, three separate ridges, lamp/floating dust, and cavity tint.
+const PLANET_ART = {
+  coal: ['#2e2437','#573c49','#855856','#674955','#4c3646','#352731','#ffbc8d',[4,0,0],'chimneys'],
+  ash: ['#413340','#80605c','#ba8b70','#997362','#755747','#513d3b','#f0cca4',[13,5,1],'sails'],
+  glass: ['#172636','#32677b','#6ca2a0','#4c7b89','#315b6b','#223e50','#a9f0ed',[-6,8,15],'basins'],
+  echo: ['#252139','#53436f','#8c6eac','#76628c','#533e69','#362b50','#e4caff',[3,2,19],'arches'],
+  root: ['#1f2d28','#506c4e','#80885d','#647859','#475b43','#2c4239','#c6ed9a',[-4,13,2],'roots'],
+  iron: ['#38262d','#825047','#bd7a61','#a36a58','#703e39','#4d2b2b','#ffc195',[15,2,0],'gantries'],
+  frost: ['#1d3045','#4e798e','#a1c6d4','#749dae','#50738a','#2c4b63','#daefff',[-5,10,22],'glaciers'],
+  brine: ['#23342f','#4f7b66','#86af8e','#698e75','#47745f','#304f45','#c8f3ca',[-2,14,9],'piers'],
+  shaft: ['#341c2c','#7c343f','#a9545b','#8f434b','#622d3b','#401f32','#ffc3a0',[15,-2,1],'vents'],
+  archive: ['#28223b','#665376','#9c8bb4','#76658d','#564866','#3a304e','#edcfff',[7,5,18],'monoliths'],
+  council: ['#343026','#766346','#bfa267','#9d8150','#755f3d','#544535','#fbe0a2',[14,9,1],'spires']
+};
+function paintMotif(ctx,x,y,size,kind,dark,light) {
+  const rect = (dx,dy,w,h,tint=dark) => {
+    ctx.fillStyle=tint;
+    ctx.fillRect(Math.floor(x+dx*size),Math.floor(y+dy*size),Math.ceil(w*size),Math.ceil(h*size));
+  };
+  const poly = (points,tint=dark) => {
+    ctx.fillStyle=tint;
+    ctx.beginPath();
+    points.forEach(([dx,dy],i) => ctx[i ? 'lineTo' : 'moveTo'](Math.floor(x+dx*size),Math.floor(y+dy*size)));
+    ctx.closePath();ctx.fill();
+  };
+  if (kind==='chimneys' || kind==='vents') {
+    rect(0,-14,4,14);rect(-2,-15,9,2);rect(9,-22,7,22);rect(8,-24,9,2);
+    rect(10,-16,4,1,light);rect(10,-6,4,1,light);
+    if (kind==='vents') {rect(12,-30,4,3,light);rect(14,-34,7,2,light);rect(17,-36,2,1,light);}
+  } else if (kind==='sails') {
+    rect(0,-22,1,22);rect(9,-15,1,15);
+    poly([[1,-20],[13,-16],[9,-11],[1,-13]]);rect(5,-12,3,1,light);
+  } else if (kind==='basins') {
+    poly([[0,-9],[3,-3],[21,-3],[25,-10],[25,-2],[21,0],[2,0]]);
+    rect(0,-10,25,1,light);rect(5,-5,15,1,light);rect(6,-16,2,8);rect(18,-15,2,6);
+  } else if (kind==='arches') {
+    poly([[0,0],[1,-12],[6,-20],[11,-23],[16,-20],[22,-12],[24,0],[19,0],[18,-12],[12,-17],[9,-17],[5,-12],[4,0]]);
+    rect(9,-21,5,1,light);rect(10,-8,2,4,light);
+  } else if (kind==='roots') {
+    poly([[1,0],[7,-10],[9,-25],[13,-31],[13,-17],[22,-21],[25,-24],[23,-18],[15,-12],[19,-3],[17,0],[11,-9],[6,0]]);
+    rect(13,-11,3,2,light);rect(19,-18,2,1,light);
+  } else if (kind==='gantries') {
+    poly([[0,0],[3,-21],[21,-21],[25,0],[22,0],[19,-17],[5,-17],[3,0]]);
+    poly([[3,-19],[21,-2],[19,0],[2,-17]]);rect(1,-20,23,2);rect(14,-19,3,1,light);rect(12,-17,1,9);
+  } else if (kind==='glaciers') {
+    poly([[0,0],[8,-16],[12,-26],[18,-17],[24,0]]);poly([[10,0],[13,-19],[17,-15],[19,0]],light);
+    poly([[20,0],[25,-10],[28,-18],[32,-9],[35,0]]);
+  } else if (kind==='piers') {
+    rect(0,-8,24,3);rect(3,-5,2,5);rect(18,-5,2,5);rect(8,-18,1,11);rect(20,-15,1,8);
+    rect(7,-18,3,1,light);rect(19,-15,3,1,light);rect(5,-4,12,1,light);
+  } else if (kind==='monoliths') {
+    poly([[1,0],[1,-15],[7,-28],[14,-21],[14,0]]);
+    poly([[17,0],[17,-16],[23,-22],[28,-17],[29,0]]);
+    rect(5,-17,6,2,light);rect(6,-13,3,1,light);rect(21,-14,3,1,light);
+  } else if (kind==='spires') {
+    poly([[0,0],[2,-10],[6,-10],[6,-20],[10,-20],[13,-34],[16,-20],[20,-20],[20,-10],[24,-10],[26,0]]);
+    rect(5,-7,15,1,light);rect(10,-12,6,1,light);rect(12,-23,2,3,light);
+  }
+}
+function biomeName(world,camera,w) {
+  const name = world.activeSite?.biome || world.getBiomeAt?.(number(camera?.x)+w*.5,number(camera?.y));
+  return PLANET_ART[name] ? name : 'coal';
+}
+
 function renderBackdrop(ctx, camera = {}, world = {}, frame = 0, state = {}, reduced = false) {
   const w = ctx.canvas.width;
   const h = ctx.canvas.height;
   const cx = number(camera.x);
   const cy = number(camera.y);
-  const sy = number(world.surfaceY, 52);
+  const sy = number(world.localSurfaceY, number(world.surfaceY, 52));
   const horizon = Math.round(sy - cy);
-  const seed = number(world.seed, number(state.seed, 71));
+  const name = biomeName(world,camera,w);
+  const theme = PLANET_ART[name];
+  const localX = cx - number(world.activeSite?.bounds?.x);
+  const seed = number(world.seed, number(state.seed, 71)) + name.charCodeAt(0) * 13;
   const motion = reduced ? 0 : number(frame);
+  const [skyTop,skyMid,skyBottom,far,mid,close,accent,tone,motif] = theme;
   const rock = ctx.createLinearGradient(0, 0, 0, h);
-  rock.addColorStop(0, shaleColor(cy - sy));
-  rock.addColorStop(.49, shaleColor(cy - sy + h * .49));
-  rock.addColorStop(1, shaleColor(cy - sy + h));
+  rock.addColorStop(0, shaleColor(cy - sy,tone));
+  rock.addColorStop(.49, shaleColor(cy - sy + h * .49,tone));
+  rock.addColorStop(1, shaleColor(cy - sy + h,tone));
   ctx.fillStyle = rock;
   ctx.fillRect(0, 0, w, h);
   if (horizon > 0) {
     const sky = ctx.createLinearGradient(0, 0, 0, Math.max(1, horizon));
-    sky.addColorStop(0, '#332737');
-    sky.addColorStop(.67, '#553947');
-    sky.addColorStop(1, '#84564f');
+    sky.addColorStop(0, skyTop);
+    sky.addColorStop(.67, skyMid);
+    sky.addColorStop(1, skyBottom);
     ctx.save();
     ctx.beginPath();
     ctx.rect(0, 0, w, horizon);
     ctx.clip();
     ctx.fillStyle = sky;
     ctx.fillRect(0, 0, w, horizon);
-    ctx.fillStyle = '#bf81718e';
-    const glowX = Math.floor(w * .67 - cx * .036);
+    ctx.fillStyle = accent + '7e';
+    const glowX = Math.floor(w * .67 - localX * .036);
     const glowY = horizon - 28;
     for (const [dx, dy, span] of [[-5, -8, 10], [-8, -6, 16], [-10, -4, 20], [-11, -2, 22], [-11, 0, 22], [-10, 2, 20], [-8, 4, 16], [-5, 6, 10]]) {
       ctx.fillRect(glowX + dx, glowY + dy, span, 2);
     }
-    fogSlope(ctx, w, horizon + 4, cx * .2, seed + 9, '#634653');
-    fogSlope(ctx, w, horizon + 15, cx * .32 + 5, seed + 37, '#493642');
-    ctx.fillStyle = '#e2b19457';
+    fogSlope(ctx,w,horizon-5,localX*.11,seed+9,far);
+    fogSlope(ctx,w,horizon+10,localX*.26+5,seed+37,mid);
+    const parallax = localX*.43;
+    const mark = Math.floor(parallax/77), rem = parallax-mark*77;
+    for (let i=-1;i<=Math.ceil(w/77)+1;i++) {
+      const pick=dustHash(mark+i,4,seed);
+      paintMotif(ctx,i*77-rem+Math.floor(pick*25),horizon+2,.65+pick*.65,motif,close,accent+'76');
+    }
+    fogSlope(ctx,w,horizon+25,localX*.52,seed+71,close);
+    ctx.fillStyle = accent+'72';
     for (let i = 0; i < 32; i++) {
-      const x = ((Math.floor(dustHash(i, 3, seed) * w + motion / (17 + i % 5) - cx * .11) % w) + w) % w;
+      const x = ((Math.floor(dustHash(i, 3, seed) * w + motion / (17 + i % 5) - localX * .11) % w) + w) % w;
       const y = Math.floor(dustHash(i, 5, seed) * Math.max(1, horizon - 1));
-      ctx.fillRect(x, y, i % 9 === 0 ? 2 : 1, 1);
+      ctx.fillRect(x, y, name==='ash' && i%5===0 ? 5 : i%9===0 ? 2 : 1, 1);
     }
     ctx.restore();
   }
   ctx.save();
   const stationX = Math.round(number(world.shop?.x, -200) - cx);
-  if (horizon > -2 && horizon < h + 22 && stationX > -22 && stationX < w + 22) drawStation(ctx, stationX, horizon, motion);
+  if (horizon > -2 && horizon < h + 22 && stationX > -22 && stationX < w + 22) drawStation(ctx, stationX, horizon, motion, accent);
   const start = Math.max(0, horizon);
   ctx.beginPath();
   ctx.rect(0, start, w, Math.max(0, h - start));
   ctx.clip();
+  // A second, slower parallax lane runs through the unfilled rock cavities.
+  const gap=81, bx=Math.floor(localX*.43/gap), by=Math.floor((cy-sy)*.53/51);
+  const sx=localX*.43-bx*gap, byOffset=(cy-sy)*.53-by*51;
+  for (let j=-1;j<=Math.ceil(h/51)+1;j++) {
+    for (let i=-1;i<=Math.ceil(w/gap)+1;i++) {
+      const v=dustHash(i+bx,j+by,seed);
+      if (v<.32) continue;
+      paintMotif(ctx, i*gap-sx+v*32,j*51-byOffset+28,.55+v*.45,motif,far+'3d',accent+'36');
+    }
+  }
   const ox = Math.floor(cx * .58 / 23);
   const oy = Math.floor(cy * .71 / 17);
   const dx = Math.floor(cx * .58) - ox * 23;
@@ -1938,15 +3826,15 @@ function renderBackdrop(ctx, camera = {}, world = {}, frame = 0, state = {}, red
       const y = j * 17 - dy + Math.floor(dustHash(i + ox, j + oy, seed + 1) * 14);
       if (y < start - 2) continue;
       if (pick < .20) {
-        ctx.fillStyle = '#764e6657';
+        ctx.fillStyle = far+'68';
         ctx.fillRect(x, y, 3 + Math.floor(pick * 54), 1);
         ctx.fillRect(x + 2, y + 1, 2, 1);
       } else if (pick < .52) {
-        ctx.fillStyle = '#c5a0aa31';
+        ctx.fillStyle = accent+'34';
         ctx.fillRect(x, y, 1 + (pick > .43 ? 1 : 0), 1);
       } else if (pick > .965) {
         const glint = (reduced || (Math.floor(motion / 31) + i + j) % 7 !== 0);
-        ctx.fillStyle = glint ? '#98799539' : '#c79ca85c';
+        ctx.fillStyle = glint ? accent+'3d' : accent+'61';
         ctx.fillRect(x, y, 1, 2);
       }
     }
@@ -2026,7 +3914,12 @@ function createUI({ onAction = () => {} } = {}) {
     'dialog', 'dialog-title', 'dialog-kicker-text', 'dialog-close', 'market-bag', 'market-coins', 'inventory',
     'sell-button', 'sell-value', 'upgrades', 'company-row', 'company-button', 'company-note', 'company-price',
     'new-mine-row', 'new-mine-title', 'new-mine-note', 'new-mine-button', 'pause-sound', 'reset-button',
-    'flashback-text', 'finale-earned', 'objective-line', 'objective-text', 'recall-label', 'touch-recall-label'
+    'flashback-text', 'flashback-lines', 'finale-earned', 'objective-line', 'objective-stamp', 'objective-text',
+    'recall-label', 'touch-recall-label', 'atlas-button', 'journal-button', 'interaction-label',
+    'atlas-size', 'atlas-count', 'atlas-zones', 'atlas-pins', 'atlas-edge', 'atlas-list',
+    'site-state', 'site-title', 'site-position', 'site-detail', 'travel-button', 'company-progress',
+    'journal-count', 'journal-chapter', 'journal-summary', 'journal-progress', 'journal-objectives',
+    'journal-archive-count', 'journal-archive'
   ].map((id) => [id, byId(id)]));
   const shell = els['game-shell'];
   const canvas = els.scene;
@@ -2049,7 +3942,9 @@ function createUI({ onAction = () => {} } = {}) {
   let mode = '';
   let localMode = '';
   let current = { screen: 'title' };
-  let marketKey = '';
+  let marketKey = '', atlasKey = '', journalKey = '', sceneKey = '', selectedSite = '';
+  let atlasButtons = [];
+  let frameWorld = null, frameBiome = 'coal';
   let wasGame = false;
   let wasMuted;
   let restoreFocus = null;
@@ -2077,7 +3972,7 @@ function createUI({ onAction = () => {} } = {}) {
     }
   };
   const gameLive = () => current.screen === 'game' && !mode && !localMode && !current.paused &&
-    !current.shopOpen && !current.campaign?.flashback && !(current.campaign?.ended && !current.campaign?.endlessLevel);
+    !current.shopOpen && !current.campaign?.flashback && !needsFinale(current.campaign);
   const action = (type, id) => {
     if (id === undefined) onAction({ type });
     else onAction({ type, id });
@@ -2215,6 +4110,12 @@ function createUI({ onAction = () => {} } = {}) {
     else if (mode === 'pause') action('togglePause');
     else if (mode === 'flashback') action('dismiss-flashback');
   };
+  function showLocal(next) {
+    localMode = next;
+    if (next === 'atlas') updateAtlas(current, current.campaign || {});
+    if (next === 'journal') updateJournal(current.campaign || {});
+    setMode(viewFor(current));
+  }
   const keyCode = (event) => {
     if (event.code) return event.code;
     if (event.key === ' ') return 'Space';
@@ -2240,6 +4141,15 @@ function createUI({ onAction = () => {} } = {}) {
       else action('togglePause');
       return;
     }
+    if ((code === 'KeyM' || code === 'KeyJ') && current.screen === 'game' &&
+        (!mode || ['pause', 'atlas', 'journal'].includes(mode))) {
+      event.preventDefault();
+      if (event.repeat) return;
+      const next = code === 'KeyM' ? 'atlas' : 'journal';
+      if (next === localMode) closeView();
+      else showLocal(next);
+      return;
+    }
     if (code === 'KeyE' && mode === 'shop' && !localMode) {
       event.preventDefault();
       if (!event.repeat) action('closeShop');
@@ -2259,7 +4169,7 @@ function createUI({ onAction = () => {} } = {}) {
     if (localMode) return localMode;
     if (state.screen !== 'game') return '';
     if (state.campaign?.flashback) return 'flashback';
-    if (state.campaign?.ended && !state.campaign.endlessLevel) return 'finale';
+    if (needsFinale(state.campaign)) return 'finale';
     if (state.shopOpen) return 'shop';
     if (state.paused) return 'pause';
     return '';
@@ -2286,21 +4196,29 @@ function createUI({ onAction = () => {} } = {}) {
     setText(els['dialog-kicker-text'], kicker);
     setText(els['dialog-title'], next === 'flashback' ? (current.campaign?.flashback?.title || title) : title);
     const primary = dialog.querySelector('[data-panel="' + next + '"] .primary:not(:disabled)');
-    queueFocus(next === 'shop' || next === 'flashback' ? dialog : (primary || dialog));
+    queueFocus(['shop', 'flashback', 'atlas', 'journal'].includes(next) ? dialog : (primary || dialog));
   }
   function onButton(event) {
     const node = event.target.closest('button');
     if (!node || node.disabled) return;
     const next = node.dataset.local;
-    if (next === 'help' || next === 'reset') {
-      localMode = next;
-      setMode(viewFor(current));
+    if (['help', 'reset', 'atlas', 'journal'].includes(next)) {
+      showLocal(next);
+    } else if (node.dataset.atlasSite && localMode === 'atlas') {
+      selectedSite = node.dataset.atlasSite;
+      updateAtlas(current, current.campaign || {});
     } else if (next === 'close') {
       closeView();
     } else if (node.dataset.action) {
       if (node.dataset.action === 'reset') {
         localMode = '';
         clearInput();
+      }
+      if (node.dataset.action === 'travel') {
+        if (localMode !== 'atlas' || !node.dataset.id || current.canTravel === false) return;
+        localMode = '';
+        clearInput();
+        setMode(viewFor(current));
       }
       action(node.dataset.action, node.dataset.id);
     } else if (node.dataset.control === 'interact') {
@@ -2381,13 +4299,179 @@ function createUI({ onAction = () => {} } = {}) {
     els.upgrades.replaceChildren(fragment);
     if (oldFocus) queueFocus(replacement || dialog);
   }
+  function textElement(parent, tag, text, className) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    node.textContent = text || '';
+    parent.append(node);
+    return node;
+  }
+  function sceneIntro(scene) {
+    const text = scene?.text || '';
+    if (!Array.isArray(scene?.lines) || !scene.lines.length) return text;
+    const transcript = scene.lines.map(line => typeof line === 'string' ? line :
+      line?.speaker ? line.speaker + ': ' + line.text : line?.text || '').join('\n\n');
+    return text.trim() === transcript.trim() ? '' : text;
+  }
+  function renderLines(parent, lines) {
+    const visible = Array.isArray(lines) ? lines.filter((line) => line && (line.text || typeof line === 'string')) : [];
+    parent.replaceChildren();
+    for (const line of visible) {
+      const row = textElement(parent, 'div', '', 'line');
+      if (line.speaker) textElement(row, 'span', line.speaker, 'line-speaker');
+      textElement(row, 'div', typeof line === 'string' ? line : line.text, 'line-text');
+    }
+    hide(parent, !visible.length);
+  }
+  const atlasLabel = site => site.name || site.label || 'Посадочная точка';
+  const atlasPos = (site, axis) => number(site[axis], number(site.spawn?.[axis]));
+  function updateAtlas(state, c) {
+    const atlas = state.atlas || c.atlas || {};
+    const sites = (Array.isArray(atlas.sites) ? atlas.sites : []).filter(s => typeof s?.id === 'string');
+    const sectors = Array.isArray(atlas.sectors) ? atlas.sectors : [];
+    const width = Math.max(1, number(atlas.width, 65536));
+    const height = Math.max(1, number(atlas.height, 16384));
+    const active = state.currentSiteId || atlas.activeSiteId || c.currentSiteId || sites[0]?.id;
+    const found = c.unlockedSites ?? state.unlockedSites;
+    const unlocked = new Set(Array.isArray(found) || found instanceof Set ? found :
+      sites.filter(s => s.unlocked !== false).map(s => s.id));
+    if (active) unlocked.add(active);
+    const status = id => id === active ? 'here' : unlocked.has(id) ? 'open' : 'locked';
+    if (!sites.some(s => s.id === selectedSite)) selectedSite = active || '';
+    const key = JSON.stringify([width, height, active, [...unlocked], sectors.map(z => [z.id,z.x,z.y,z.w,z.h]),
+      sites.map(s => [s.id,s.name,s.biome,atlasPos(s,'x'),atlasPos(s,'y')])]);
+    if (key !== atlasKey) {
+      atlasKey = key;
+      const oldSite = document.activeElement?.dataset?.atlasSite;
+      atlasButtons = [];
+      const zones = document.createDocumentFragment(), pins = document.createDocumentFragment(), list = document.createDocumentFragment();
+      for (const [i,z] of sectors.entries()) {
+        const node = textElement(zones,'span','','atlas-zone');
+        const x = CLAMP(number(z.x, i * width / sectors.length) / width, 0, 1);
+        const y = CLAMP(number(z.y) / height, 0, 1);
+        const w = CLAMP(number(z.w, width / sectors.length) / width, 0, 1 - x);
+        const h = CLAMP(number(z.h, height) / height, .09, 1);
+        for (const [name, value] of Object.entries({left:2+x*96,top:10+y*77,width:w*96,height:h*77}))
+          node.style.setProperty('--zone-'+name, value+'%');
+        node.style.setProperty('--atlas-color', PLANET_COLOR[z.biome] || '#83677e');
+      }
+      for (const [i,site] of sites.entries()) {
+        const st = status(site.id), name = atlasLabel(site);
+        const label = st === 'here' ? 'Здесь' : st === 'open' ? 'Открыто' : 'Закрыто';
+        const row = textElement(textElement(list,'li'),'button','','atlas-row');
+        const pin = textElement(pins,'button','','atlas-pin');
+        for (const item of [row,pin]) {
+          item.type = 'button';
+          item.dataset.atlasSite = site.id;
+          item.dataset.state = st;
+          atlasButtons.push(item);
+        }
+        row.style.setProperty('--atlas-color', PLANET_COLOR[site.biome] || '#a38cab');
+        textElement(row,'i').setAttribute('aria-hidden','true');
+        textElement(row,'span',name);
+        textElement(row,'small',label);
+        pin.tabIndex = -1;
+        pin.title = name + ': ' + label;
+        pin.setAttribute('aria-label', pin.title);
+        pin.style.setProperty('--pin-x', (5+CLAMP(atlasPos(site,'x')/width,0,1)*90)+'%');
+        pin.style.setProperty('--pin-y', (18+CLAMP(atlasPos(site,'y')/height,0,1)*64+i%2*8)+'%');
+      }
+      els['atlas-zones'].replaceChildren(zones);
+      els['atlas-pins'].replaceChildren(pins);
+      els['atlas-list'].replaceChildren(list);
+      if (oldSite) queueFocus(atlasButtons.find(item => item.dataset.atlasSite === oldSite && item.tabIndex !== -1) || dialog);
+      setText(els['atlas-size'], integer(width) + ' × ' + integer(height));
+      setText(els['atlas-edge'], integer(width) + ' м →');
+      setText(els['atlas-count'], sites.filter(site=>unlocked.has(site.id)).length + ' / ' + sites.length + ' открыто');
+    }
+    for (const item of atlasButtons) setAttr(item,'aria-pressed',item.dataset.atlasSite === selectedSite);
+    const site = sites.find(item => item.id === selectedSite), button = els['travel-button'];
+    const st = site ? status(site.id) : 'empty';
+    const waiting = state.canTravel === false;
+    const labels = {here:'ТЕКУЩИЙ РАЙОН',open:'ПЕРЕХОД ОТКРЫТ',locked:'ПЕРЕХОД ЗАКРЫТ',empty:'НЕТ КООРДИНАТ'};
+    setText(els['site-state'],labels[st]);
+    setText(els['site-title'],site ? atlasLabel(site) : '');
+    setText(els['site-position'],site ? 'X ' + integer(atlasPos(site,'x')) + ' м · Y ' + integer(atlasPos(site,'y')) + ' м' : '');
+    setText(els['site-detail'],!site ? 'Карта загрузится вместе с миром.' : st === 'locked' ?
+      site.lockedReason || c.siteLockReasons?.[site.id] || 'Район откроется по ходу расследования.' :
+      st === 'open' && waiting ? state.travelReason || (state.paused && state.nearShop ?
+        'Сними паузу, чтобы пересесть на этой станции.' : 'Для перехода подойди к действующему подъёмнику.') :
+      site.description || PLANET_CAPTION[site.biome] || '');
+    setText(button, st === 'here' ? 'Ты здесь' : st === 'locked' ? 'Район закрыт' : waiting ? 'Нужен подъёмник' : 'Перейти →');
+    disabled(button,st !== 'open' || waiting);
+    if (site) button.dataset.id = site.id;
+    else button.removeAttribute('data-id');
+  }
+  function updateJournal(c) {
+    const log = c.storyLog || {};
+    const tasks = Array.isArray(log.objectives) ? log.objectives : [];
+    const archive = Array.isArray(log.archive) ? log.archive.filter(a => a && a.unlocked !== false) : [];
+    const chapter = log.chapter?.title || log.chapter || c.chapter || 'Журнал смены';
+    const description = log.summary || c.objective || 'Здесь появятся задания и улики.';
+    const summary = log.restoreArchive ? 'Старый выкуп сохранён. Повторно платить не нужно. ' + description : description;
+    const total = natural(log.totalChapters);
+    const index = total ? Math.max(1, Math.min(total, natural(log.chapterIndex))) : 0;
+    const key = JSON.stringify([chapter,summary,index,total,tasks,archive]);
+    if (key === journalKey) return;
+    journalKey = key;
+    setText(els['journal-count'], total ? 'ГЛАВА ' + index + ' / ' + total : 'АРХИВ РАССЛЕДОВАНИЯ');
+    setText(els['journal-chapter'],chapter);
+    setText(els['journal-summary'],summary);
+    setText(els['journal-progress'],tasks.length ? tasks.filter(task=>task.done||task.completed).length + ' / ' + tasks.length : '');
+    const list = document.createDocumentFragment();
+    for (const task of tasks) {
+      const done = task.done || task.completed;
+      const running = task.active || log.activeObjective?.id === task.id || log.activeObjective === task.id;
+      const item = textElement(list,'li');
+      item.dataset.status = done ? 'done' : running ? 'active' : 'waiting';
+      textElement(item,'span',done?'✓':running?'◆':'◇').setAttribute('aria-label',done?'Выполнено':running?'Текущая':'Ожидает');
+      const label = textElement(item,'div');
+      textElement(label,'strong',task.label || 'Задача');
+      if (!done && task.hint) textElement(label,'small',task.hint);
+      if (number(task.target) > 1) textElement(item,'span',integer(task.current ?? task.progress)+' / '+integer(task.target),'tally');
+    }
+    if (!tasks.length) {
+      const item = textElement(list,'li');
+      textElement(item,'span','·');
+      textElement(item,'span',c.ended ? 'Расследование завершено.' : 'Новая задача появится здесь.');
+    }
+    els['journal-objectives'].replaceChildren(list);
+    const keep = new Set(Array.from(els['journal-archive'].querySelectorAll('details[open]'), node=>node.dataset.scene));
+    const records = document.createDocumentFragment();
+    for (const record of archive) {
+      const row = textElement(records,'details');
+      row.dataset.scene = record.id || record.title || '';
+      row.open = keep.has(row.dataset.scene);
+      textElement(row,'summary',record.title || 'Запись');
+      if (sceneIntro(record)) textElement(row,'p',sceneIntro(record));
+      renderLines(textElement(row,'div','','scene-lines'),record.lines);
+    }
+    if (!archive.length) textElement(records,'p','Прочитанные записи можно будет пересмотреть здесь.','archive-empty');
+    setText(els['journal-archive-count'],archive.length || '');
+    els['journal-archive'].replaceChildren(records);
+  }
+  function updateScene(scene) {
+    const hash = JSON.stringify([scene.id,scene.text,scene.lines]);
+    if (sceneKey === hash) return;
+    sceneKey = hash;
+    const intro = sceneIntro(scene);
+    setText(els['flashback-text'],intro);
+    hide(els['flashback-text'],!intro);
+    renderLines(els['flashback-lines'],scene.lines);
+  }
+
   function updateShop(state, c, bag, cap, coins, goal, endless) {
     const inventory = Array.isArray(c.inventory) ? c.inventory : [];
     const upgrades = Array.isArray(c.upgrades) ? c.upgrades : [];
     const own = Boolean(c.ended);
-    const canBuyCompany = !own && bag === 0 && (state.canBuyCompany ?? c.canBuyCompany ?? (coins >= goal && goal > 0));
+    const useEscrow = Number.isFinite(c.escrow);
+    const funds = useEscrow ? natural(c.escrow) : coins;
+    const reason = c.companyNote || c.storyLog?.buyBlockedReason || c.buyBlockedReason || '';
+    const canBuyCompany = !own && bag === 0 && (state.canBuyCompany ?? c.canBuyCompany ?? (funds >= goal && goal > 0));
     const canNextMine = (state.canNextMine ?? c.canNextMine ?? (bag === 0)) && bag === 0;
-    const key = JSON.stringify([bag, cap, coins, goal, own, endless, canBuyCompany, canNextMine, c.mineNumber, c.mineDescription, inventory, upgrades]);
+    const legacyStarter = Boolean(own && !endless && c.storyLog?.restoreArchive);
+    const legacyReady = legacyStarter && c.canStartEndless === true && bag === 0;
+    const key = JSON.stringify([bag, cap, coins, goal, funds, reason, own, endless, canBuyCompany, canNextMine, legacyStarter, legacyReady, c.mineNumber, c.mineDescription, inventory, upgrades]);
     if (marketKey === key) return;
     marketKey = key;
     setText(els['market-bag'], integer(bag) + ' / ' + integer(cap));
@@ -2400,12 +4484,17 @@ function createUI({ onAction = () => {} } = {}) {
     hide(els['company-row'], own || goal <= 0);
     disabled(els['company-button'], !canBuyCompany);
     setText(els['company-price'], integer(goal) + ' ¤');
-    setText(els['company-note'], bag > 0 ? 'Сначала продай груз.' :
-      (coins < goal ? 'До выкупа не хватает ' + integer(goal - coins) + ' ¤.' : 'Монет хватает. После выкупа архив откроется.'));
-    const nextLabel = endless ? 'Шахта ' + integer(endless + 1) : 'Новая шахта';
+    setText(els['company-note'], bag > 0 ? 'Сначала продай груз.' : reason ||
+      (funds < goal ? 'До выкупа не хватает ' + integer(goal - funds) + ' ¤.' : 'Взнос собран. После выкупа права перейдут тебе.'));
+    setText(els['company-progress'], useEscrow ? 'Взнос ' + integer(funds) + ' / ' + integer(goal) + ' ¤' : '');
+    const nextLabel = legacyStarter ? 'Бесконечные шахты' : endless ? 'Шахта ' + integer(endless + 1) : 'Новая шахта';
+    hide(els['new-mine-row'], Boolean(c.storyLog) && !endless && !legacyStarter);
     setText(els['new-mine-title'], nextLabel);
-    setText(els['new-mine-note'], bag > 0 ? 'Сначала освободи рюкзак.' : 'Порода и залы обновятся, накопления останутся.');
-    disabled(els['new-mine-button'], !canNextMine);
+    setText(els['new-mine-note'], bag > 0 ? 'Сначала освободи рюкзак.' :
+      legacyStarter ? 'Выкуп уже оплачен. Снаряжение и расследование останутся.' :
+        'Порода и залы обновятся, накопления останутся.');
+    els['new-mine-button'].dataset.action = legacyStarter ? 'start-endless' : 'next-mine';
+    disabled(els['new-mine-button'], legacyStarter ? !legacyReady : !canNextMine);
   }
 
   function update(state) {
@@ -2415,13 +4504,16 @@ function createUI({ onAction = () => {} } = {}) {
     const bag = natural(c.bagUsed);
     const cap = natural(c.bagCapacity);
     const coins = natural(c.coins);
-    const goal = natural(c.goal);
+    const goal = natural(c.companyPrice ?? c.goal);
+    const funds = Number.isFinite(c.escrow) ? natural(c.escrow) : coins;
     const endless = natural(c.endlessLevel);
     if (shell.dataset.screen !== (game ? 'game' : 'title')) shell.dataset.screen = game ? 'game' : 'title';
     shell.classList.toggle('touch-ui', touch);
     hide(els['title-screen'], game);
     hide(els.hud, !game);
     hide(els['pause-button'], !game);
+    hide(els['atlas-button'], !game);
+    hide(els['journal-button'], !game);
     hide(els['touch-pad'], !game || !touch);
     hide(els['keyboard-strip'], !game || touch);
     hide(els['screen-mark'], !game);
@@ -2463,13 +4555,19 @@ function createUI({ onAction = () => {} } = {}) {
       setText(els['hud-coins'], integer(coins));
       setText(els['hud-pulse'], pulseLocked ? 'Не куплен' : (remaining > .1 ? Math.ceil(remaining) + ' с' : 'Готов'));
       markProgress(els['pulse-meter'], pulseLocked ? 0 : 1 - remaining / duration);
-      setText(els['hud-goal-label'], endless ? 'Спуск' : 'Выкуп');
-      setText(els['hud-goal'], endless ? '№ ' + integer(endless) : (c.ended ? 'Готово' : integer(coins) + ' / ' + integer(goal)));
-      markProgress(els['goal-meter'], c.ended ? 1 : (goal > 0 ? coins / goal : 0));
-      setText(els['shaft-label'], 'ШТРЕК ' + String(Math.max(1, natural(c.mineNumber || endless || 1))).padStart(2, '0'));
+      setText(els['hud-goal-label'], endless ? 'Спуск' : Number.isFinite(c.escrow) ? 'Взнос' : 'Выкуп');
+      setText(els['hud-goal'], endless ? '№ ' + integer(endless) : (c.ended ? 'Готово' : integer(funds) + ' / ' + integer(goal)));
+      markProgress(els['goal-meter'], c.ended ? 1 : (goal > 0 ? funds / goal : 0));
+      const here = current.currentSite || current.atlas?.sites?.find(item => item.id === current.currentSiteId);
+      setText(els['shaft-label'], here ? atlasLabel(here).toUpperCase() :
+        'ШТРЕК ' + String(Math.max(1, natural(c.mineNumber || endless || 1))).padStart(2, '0'));
       setText(els['recall-label'], recall > .1 ? 'маяк · ' + Math.ceil(recall) + ' с' : 'маяк');
       setText(els['touch-recall-label'], recall > .1 ? Math.ceil(recall) + ' с' : 'Маяк');
-      const goalDescription = typeof c.objective === 'string' ? c.objective : '';
+      const log = c.storyLog, objective = log?.activeObjective;
+      const goalDescription = (typeof c.objective === 'string' && c.objective) ||
+        objective?.hint || objective?.label || log?.summary || '';
+      const total = natural(log?.totalChapters);
+      setText(els['objective-stamp'], total && !c.ended ? 'ГЛ. ' + Math.max(1, Math.min(total,natural(log?.chapterIndex))) : 'ЗАДАЧА');
       hide(els['objective-line'], !goalDescription);
       setText(els['objective-text'], goalDescription);
     } else {
@@ -2486,18 +4584,43 @@ function createUI({ onAction = () => {} } = {}) {
 
     const view = viewFor(current);
     if (view === 'shop') updateShop(current, c, bag, cap, coins, goal, endless);
-    if (view === 'flashback') setText(els['flashback-text'], c.flashback.text || '');
+    if (view === 'atlas') updateAtlas(current, c);
+    if (view === 'journal') updateJournal(c);
+    if (view === 'flashback') updateScene(c.flashback);
     if (view === 'finale') {
       setText(els['finale-earned'], integer(c.totalEarned) + ' ¤');
       disabled(dialog.querySelector('[data-action="start-endless"]'), c.canStartEndless === false);
     }
     setMode(view);
     if (view === 'flashback') setText(els['dialog-title'], c.flashback.title || SCENE_LABELS.flashback[1]);
-    hide(els['shop-prompt'], !game || !current.nearShop || Boolean(view));
+    const prompt = 'interactionPrompt' in current ? current.interactionPrompt :
+      current.nearStoryInteraction ? {kind:'story',label:c.storyInteraction?.label || 'Осмотреть'} :
+      current.nearShop ? {kind:'shop',label:'Мастерская'} : null;
+    hide(els['shop-prompt'], !game || !prompt || Boolean(view));
+    if (prompt) {
+      const kind = prompt.kind === 'story' ? 'story' : 'shop';
+      if (els['shop-prompt'].dataset.kind !== kind) els['shop-prompt'].dataset.kind = kind;
+      setText(els['interaction-label'], prompt.label || (kind === 'story' ? 'Осмотреть' : 'Мастерская'));
+    }
   }
 
-  const drawOverlay = (ctx) => {
+  const drawOverlay = (ctx, state, camera) => {
     if (!gameLive()) return;
+    const wanted = state?.campaign?.interactionIds;
+    const points = frameWorld?.activeSite?.storySites;
+    if (camera && Array.isArray(wanted) && Array.isArray(points) && wanted.length) {
+      ctx.save();
+      ctx.fillStyle = '#f4c780';
+      for (const p of points) {
+        if (!wanted.includes(p.id)) continue;
+        const x = Math.round(p.x - camera.x), y = Math.round(p.y - camera.y) - 7;
+        if (x < 2 || y < 2 || x >= ctx.canvas.width-2 || y >= ctx.canvas.height-2) continue;
+        ctx.fillRect(x,y-2,1,5);
+        ctx.fillRect(x-1,y-1,3,3);
+        ctx.fillRect(x-2,y,5,1);
+      }
+      ctx.restore();
+    }
     const aim = pointerDrag?.aim || pointerAim;
     if (!aim) return;
     const x = Math.round(aim.x);
@@ -2518,8 +4641,13 @@ function createUI({ onAction = () => {} } = {}) {
     clearInput,
     isLocalModalOpen: () => Boolean(localMode),
     prefersReducedMotion: () => reduce.matches,
-    drawBackdrop: (ctx, camera, world, frame, state) => renderBackdrop(ctx, camera, world, frame, state, reduce.matches),
-    drawSprite: (ctx, entity, x, y, tick) => renderSprite(ctx, entity, x, y, tick, reduce.matches),
+    drawBackdrop: (ctx, camera, world, frame, state) => {
+      frameWorld = world;
+      frameBiome = biomeName(world,camera,ctx.canvas.width);
+      renderBackdrop(ctx,camera,world,frame,state,reduce.matches);
+    },
+    drawSprite: (ctx, entity, x, y, tick) => renderSprite(ctx,entity,x,y,tick,reduce.matches,
+      frameBiome === 'coal' && entity.kind !== 'player' ? entity.biome || frameBiome : frameBiome),
     drawOverlay,
     update,
     sound: audio.play
@@ -2528,13 +4656,399 @@ function createUI({ onAction = () => {} } = {}) {
 
 return { createUI };
 })();
-modules.main = (() => {
-const { World, HARDNESS, MATERIAL_NAME } = modules.world;
-const { Engine } = modules.engine;
-const { Campaign } = modules.campaign;
-const { createUI } = modules.ui;
+modules["investigation-ui"] = (() => {
+const { beginInvestigation, rotateMask, inspectInvestigation, hintInvestigation } = modules["investigation"];
 
+// The puzzles are local notes, not world state. Closing the panel retains the working copy.
+const svgNS = 'http://www.w3.org/2000/svg';
+const LINKS = [
+  [1, 'север', 'M16 16V0'],
+  [2, 'восток', 'M16 16H32'],
+  [4, 'юг', 'M16 16V32'],
+  [8, 'запад', 'M16 16H0']
+];
+
+function installInvestigationStyle() {
+  if (document.getElementById('investigation-style')) return;
+  const css = document.createElement('style');
+  css.id = 'investigation-style';
+  css.textContent = [
+    '#investigation-layer{--ix-bg:#241c26;--ix-card:#1b1721;--ix-line:#635062;--ix-ink:#f8eadc;--ix-soft:#d0bfc7;--ix-gold:#ffbc76;--ix-mint:#a8ebd3;position:fixed;inset:0;z-index:30;display:grid;place-items:center;padding:max(9px,env(safe-area-inset-top)) max(9px,env(safe-area-inset-right)) max(9px,env(safe-area-inset-bottom)) max(9px,env(safe-area-inset-left));background:#100c15e8;color:var(--ix-ink);font-family:system-ui,sans-serif}',
+    '#investigation-layer[hidden],#investigation-layer [hidden]{display:none!important}',
+    '#investigation-layer button{font:inherit;color:inherit;line-height:1.1;border:1px solid var(--ix-line);background:#352937;cursor:pointer;touch-action:manipulation}',
+    '#investigation-layer button:focus-visible,#investigation-layer summary:focus-visible{outline:2px solid var(--ix-mint);outline-offset:2px}',
+    '#investigation-layer button:disabled{opacity:.55;cursor:not-allowed}',
+    '#investigation-layer button:not(:disabled):hover{border-color:var(--ix-gold)}',
+    '#investigation-layer .ix-shell{width:min(650px,100%);max-height:calc(100vh - 18px);max-height:calc(100svh - 18px);overflow:auto;overscroll-behavior:contain;background:var(--ix-bg);border:1px solid var(--ix-line);border-top:3px solid var(--ix-gold);box-shadow:0 22px 60px #06040ab0;outline:none;scrollbar-color:#886d87 var(--ix-bg)}',
+    '#investigation-layer .ix-head{position:sticky;top:0;z-index:2;display:flex;justify-content:space-between;align-items:start;gap:9px;padding:13px 16px 10px;background:var(--ix-bg);border-bottom:1px solid var(--ix-line)}',
+    '#investigation-layer .ix-kicker{margin:0;color:var(--ix-gold);font:750 10px/1.25 ui-monospace,monospace;letter-spacing:.12em;text-transform:uppercase}',
+    '#investigation-layer h2{margin:4px 0 0;font-size:clamp(20px,5vw,30px);line-height:1.12;letter-spacing:-.025em}',
+    '#investigation-layer .ix-close{width:42px;height:42px;min-width:42px;padding:0;font-size:23px}',
+    '#investigation-layer .ix-body{padding:12px 16px 10px}',
+    '#investigation-layer .ix-body>p{margin:0 0 9px;color:var(--ix-soft);font-size:13px;line-height:1.45}',
+    '#investigation-layer .ix-instructions{color:var(--ix-mint)!important;font-size:12px!important}',
+    '#investigation-layer .ix-board{display:grid;grid-template-columns:repeat(var(--ix-columns,4),minmax(32px,1fr));gap:4px;width:min(100%,365px);margin-inline:auto;padding:3px;overflow-x:auto;overscroll-behavior-x:contain}',
+    '#investigation-layer .ix-tile{display:grid;place-items:center;position:relative;min-width:32px;min-height:32px;aspect-ratio:1;padding:0;color:#846c90;background:#201927;border-color:#4c3b54}',
+    '#investigation-layer .ix-tile[data-energized="true"]{color:#81dfbb;border-color:#548779;background:#202e30}',
+    '#investigation-layer .ix-tile[data-source="true"]{color:#ffd097;border-color:#d5a06d;background:#42312f;opacity:1;cursor:default}',
+    '#investigation-layer .ix-tile svg{width:100%;height:100%;max-width:80px;max-height:80px;overflow:hidden}',
+    '#investigation-layer .ix-key{display:flex;justify-content:center;flex-wrap:wrap;gap:4px 12px;margin:6px 0;color:var(--ix-soft);font-size:10px}',
+    '#investigation-layer .ix-key b{color:var(--ix-gold)}',
+    '#investigation-layer .ix-key span:last-child b{color:var(--ix-mint)}',
+    '#investigation-layer .ix-clues{border:1px solid var(--ix-line);background:var(--ix-card);margin:0 0 9px}',
+    '#investigation-layer .ix-clues summary{cursor:pointer;padding:8px 9px;font-size:12px;font-weight:750;color:var(--ix-mint)}',
+    '#investigation-layer .ix-clues ol{margin:0;padding:0 9px 8px 26px;color:var(--ix-soft);font-size:12px;line-height:1.35}',
+    '#investigation-layer .ix-clues li+li{margin-top:5px}',
+    '#investigation-layer .ix-dossier{margin:0;padding:0;list-style:none;display:grid;gap:4px}',
+    '#investigation-layer .ix-paper{display:grid;grid-template-columns:25px minmax(0,1fr) auto;align-items:center;gap:6px;padding:4px 6px;background:#2e2330;border:1px solid #544154;min-height:42px}',
+    '#investigation-layer .ix-paper-index{color:var(--ix-gold);font:750 11px/1.3 ui-monospace,monospace}',
+    '#investigation-layer .ix-paper-label{font-size:12px;line-height:1.25;overflow-wrap:anywhere}',
+    '#investigation-layer .ix-paper-controls{display:flex;gap:3px}',
+    '#investigation-layer .ix-paper-controls button{width:33px;height:34px;padding:0;font-size:16px}',
+    '#investigation-layer .ix-foot{padding:8px 16px 13px;border-top:1px solid var(--ix-line);background:#201923}',
+    '#investigation-layer .ix-status{margin:0 0 8px;color:var(--ix-soft);font:700 11px/1.38 ui-monospace,monospace}',
+    '#investigation-layer .ix-actions{display:flex;flex-wrap:wrap;gap:5px}',
+    '#investigation-layer .ix-actions button{padding:7px 10px;min-height:38px;font-size:12px;font-weight:750}',
+    '#investigation-layer .ix-actions .ix-primary{background:var(--ix-gold);color:#281b23;border-color:#e9a56f;box-shadow:inset 0 -3px #b67251}',
+    '@media(max-width:430px){#investigation-layer .ix-head,#investigation-layer .ix-body,#investigation-layer .ix-foot{padding-inline:9px}#investigation-layer .ix-board{gap:3px}#investigation-layer .ix-paper{grid-template-columns:19px minmax(0,1fr) auto;gap:4px;padding-inline:4px}}',
+    '@media(prefers-reduced-motion:reduce){#investigation-layer,#investigation-layer *{scroll-behavior:auto}}'
+  ].join('');
+  document.head.append(css);
+}
+
+const svgElement = (name, attrs) => {
+  const element = document.createElementNS(svgNS, name);
+  for (const [a, v] of Object.entries(attrs)) element.setAttribute(a, v);
+  return element;
+};
+const button = (label, attrs = {}) => {
+  const node = document.createElement('button');
+  node.type = 'button';
+  node.textContent = label;
+  for (const [a, v] of Object.entries(attrs)) node.setAttribute(a, v);
+  return node;
+};
+
+function buildTile(index) {
+  const node = button('', { class: 'ix-tile', 'data-investigation-tile': index });
+  const wire = svgElement('svg', { viewBox: '0 0 32 32', 'aria-hidden': 'true', 'shape-rendering': 'crispEdges' });
+  const outline = svgElement('path', { stroke: '#12111b', 'stroke-width': 7, fill: 'none' });
+  const trace = svgElement('path', { stroke: 'currentColor', 'stroke-width': 3, fill: 'none' });
+  const anchor = svgElement('rect', { x: 13, y: 13, width: 6, height: 6, fill: 'currentColor' });
+  wire.append(outline, trace, anchor);
+  node.append(wire);
+  return { node, outline, trace, anchor };
+}
+
+function createInvestigationUI({ onComplete = () => {} } = {}) {
+  installInvestigationStyle();
+  const layer = document.createElement('div');
+  layer.id = 'investigation-layer';
+  layer.hidden = true;
+  // Static template only. Puzzle and dialogue strings are assigned through textContent.
+  layer.innerHTML = [
+    '<section class="ix-shell" role="dialog" aria-modal="true" aria-labelledby="investigation-title" tabindex="-1">',
+    '<header class="ix-head"><div><p class="ix-kicker"></p><h2 id="investigation-title"></h2></div>',
+    '<button type="button" class="ix-close" id="investigation-close" aria-label="Отложить расследование" title="Отложить (Esc)">×</button></header>',
+    '<div class="ix-body"><p class="ix-intro"></p><p class="ix-instructions"></p>',
+    '<div class="ix-circuit" hidden><div class="ix-board" id="investigation-board" role="group" aria-label="Схема проводов"></div>',
+    '<p class="ix-key"><span><b>■</b> Источник</span><span><b>■</b> Питание подано</span></p></div>',
+    '<div class="ix-chronology" hidden><details class="ix-clues" open><summary>Что известно</summary><ol></ol></details>',
+    '<ol class="ix-dossier" id="investigation-dossier" aria-label="Порядок событий"></ol></div></div>',
+    '<footer class="ix-foot"><p class="ix-status" id="investigation-status" role="status" aria-live="polite"></p>',
+    '<div class="ix-actions"><button type="button" class="ix-primary" id="investigation-check">Проверить</button>',
+    '<button type="button" id="investigation-hint">Подсказка</button>',
+    '<button type="button" id="investigation-cancel">Отложить</button></div></footer></section>'
+  ].join('');
+  document.body.append(layer);
+
+  const get = (sel) => layer.querySelector(sel);
+  const shell = get('.ix-shell');
+  const board = get('.ix-board');
+  const dossier = get('.ix-dossier');
+  const status = get('.ix-status');
+  const history = new Map();
+  let active = null;
+  let wires = [];
+  let before = null;
+  let inertBefore = null;
+  let committing = false;
+  let shellBefore = null;
+
+  function dimensions(state) {
+    const s = state.size;
+    const cols = Number.isInteger(s) ? s :
+      Number.isInteger(s?.cols || s?.w || s?.width) ? (s.cols || s.w || s.width) :
+      Math.round(Math.sqrt(state.tiles.length));
+    return Math.max(1, cols);
+  }
+  function inspect() {
+    return inspectInvestigation(active) || {};
+  }
+  function progress(result) {
+    if (active.type === 'circuit') {
+      const value = Array.isArray(result.energized) ? result.energized.filter(Boolean).length : 0;
+      return 'Под питанием: ' + value + ' / ' + (result.total ?? active.tiles.length) + '.';
+    }
+    const max = result.total ?? active.clues.length;
+    const count = Number.isFinite(result.valid) ? result.valid : (result.solved ? max : 0);
+    return 'Подтверждено связей: ' + count + ' / ' + max + '.';
+  }
+  function repaintWires(result) {
+    const cols = dimensions(active);
+    if (wires.length !== active.tiles.length) {
+      board.replaceChildren();
+      wires = Array.from(active.tiles, (_, i) => buildTile(i));
+      for (const item of wires) board.append(item.node);
+      board.style.setProperty('--ix-columns', cols);
+    }
+    for (const [index, item] of wires.entries()) {
+      const mask = rotateMask(active.tiles[index], active.turns[index] || 0);
+      const live = Boolean(result.energized?.[index]);
+      const source = index === (active.source ?? 0);
+      const arms = LINKS.filter(([bit]) => mask & bit);
+      const path = arms.map(([, , segment]) => segment).join('');
+      item.node.dataset.source = String(source);
+      item.node.dataset.energized = String(live);
+      item.node.disabled = source;
+      item.node.setAttribute('aria-label', 'Плитка ' + (Math.floor(index / cols) + 1) + ':' +
+        (index % cols + 1) + (source ? ', источник' : '') + (live ? ', под питанием' : '') +
+        '. Стыки: ' + (arms.map(([, dir]) => dir).join(', ') || 'нет') +
+        (source ? '. Источник закреплён.' : '. Повернуть по часовой.'));
+      item.outline.setAttribute('d', path);
+      item.trace.setAttribute('d', path);
+      item.anchor.setAttribute('width', source ? '8' : '6');
+      item.anchor.setAttribute('height', source ? '8' : '6');
+      item.anchor.setAttribute('x', source ? '12' : '13');
+      item.anchor.setAttribute('y', source ? '12' : '13');
+    }
+  }
+  function repaintDossier(focus = null) {
+    const labels = new Map(active.cards.map((card) => [card.id, card.label]));
+    const list = document.createDocumentFragment();
+    let recovery = null;
+    for (const [index, id] of active.order.entries()) {
+      const row = document.createElement('li');
+      row.className = 'ix-paper';
+      row.dataset.investigationCard = id;
+      const number = document.createElement('span');
+      number.className = 'ix-paper-index';
+      number.textContent = String(index + 1).padStart(2, '0');
+      const name = document.createElement('span');
+      name.className = 'ix-paper-label';
+      name.textContent = labels.get(id) || id;
+      const buttons = document.createElement('div');
+      buttons.className = 'ix-paper-controls';
+      const up = button('↑', { 'data-investigation-move': '-1', 'data-investigation-index': index,
+        'aria-label': 'Выше: ' + name.textContent, title: 'Выше' });
+      const down = button('↓', { 'data-investigation-move': '1', 'data-investigation-index': index,
+        'aria-label': 'Ниже: ' + name.textContent, title: 'Ниже' });
+      up.disabled = index === 0;
+      down.disabled = index + 1 === active.order.length;
+      if (focus?.id === id) recovery = focus.move < 0 ? (up.disabled ? down : up) : (down.disabled ? up : down);
+      buttons.append(up, down);
+      row.append(number, name, buttons);
+      list.append(row);
+    }
+    dossier.replaceChildren(list);
+    if (recovery && !recovery.disabled) recovery.focus({ preventScroll: true });
+  }
+  function refresh(message = '', focus = null) {
+    const result = inspect();
+    if (active.type === 'circuit') repaintWires(result);
+    else repaintDossier(focus);
+    get('#investigation-hint').disabled = Boolean(result.solved);
+    status.textContent = message ? message + ' ' + progress(result) :
+      result.solved ? 'Можно сверить решение. ' + progress(result) : progress(result);
+    return result;
+  }
+  function reveal(state) {
+    const circuit = state.type === 'circuit';
+    get('.ix-kicker').textContent = circuit ? 'ПРОТОКОЛ / СХЕМА' : 'ПРОТОКОЛ / ХРОНОЛОГИЯ';
+    get('#investigation-title').textContent = state.title || 'Восстановление записи';
+    get('.ix-intro').textContent = state.intro || '';
+    get('.ix-instructions').textContent = circuit
+      ? 'Поворачивай плитки на 90°, пока питание не дойдёт до всей схемы без разрывов.'
+      : 'Поставь ранние события выше поздних. Условия из «Что известно» должны совпасть со всей цепочкой.';
+    get('.ix-circuit').hidden = !circuit;
+    get('.ix-chronology').hidden = circuit;
+    board.replaceChildren();
+    dossier.replaceChildren();
+    wires = [];
+    if (!circuit) {
+      const clues = get('.ix-clues ol');
+      clues.replaceChildren();
+      const labels = new Map(state.cards.map(card => [card.id,card.label]));
+      for (const clue of state.clues) {
+        const item = document.createElement('li');
+        item.textContent = clue.text || (labels.get(clue.before) || clue.before) + ' было раньше: ' + (labels.get(clue.after) || clue.after) + '.';
+        clues.append(item);
+      }
+      get('.ix-clues').open = state.cluesOpen !== false;
+    }
+    shell.scrollTop = 0;
+    refresh();
+  }
+  function close() {
+    if (!active) return false;
+    if (active.type === 'dossier') active.cluesOpen = get('.ix-clues').open;
+    active = null;
+    layer.hidden = true;
+    if (shellBefore && inertBefore !== null) shellBefore.inert = inertBefore;
+    if (before?.isConnected && !before.closest('[hidden],[inert]')) before.focus({ preventScroll: true });
+    else document.getElementById('scene')?.focus({ preventScroll: true });
+    shellBefore = before = inertBefore = null;
+    return true;
+  }
+  function open(id) {
+    if (active?.id === id) return true;
+    // Keep drafts separate, including when a different puzzle is opened.
+    const next = history.get(id) || beginInvestigation(id);
+    if (!next || !['circuit','dossier'].includes(next.type)) return false;
+    if (active?.type === 'dossier') active.cluesOpen = get('.ix-clues').open;
+    if (!active) {
+      before = document.activeElement;
+      shellBefore = document.getElementById('game-shell');
+      inertBefore = shellBefore?.inert ?? null;
+      if (shellBefore) shellBefore.inert = true;
+    }
+    history.set(id,next);
+    active = next;
+    layer.hidden = false;
+    reveal(next);
+    shell.focus({ preventScroll: true });
+    return true;
+  }
+  function swap(index, delta) {
+    const other = index + delta;
+    if (index < 0 || index >= active.order.length || other < 0 || other >= active.order.length) return;
+    const id = active.order[index];
+    [active.order[index],active.order[other]] = [active.order[other],active.order[index]];
+    refresh('',{ id, move: delta });
+  }
+  function check() {
+    if (committing) return;
+    if (!inspect().solved) {
+      refresh(active.type === 'circuit' ? 'Схема ещё не замкнута.' : 'Не все записи на своих местах.');
+      return;
+    }
+    const id = active.id;
+    const evidence = active.type === 'circuit' ? { id, turns: Array.from(active.turns) } : { id, order: Array.from(active.order) };
+    committing = true;
+    try {
+      close();
+      onComplete(id,evidence);
+    } finally {
+      committing = false;
+    }
+  }
+  function hint() {
+    const before = active.type === 'circuit' ? Array.from(active.turns) : Array.from(active.order);
+    const answer = hintInvestigation(active);
+    if (answer?.id === active.id && answer.type === active.type) {
+      active = answer;
+      history.set(answer.id,answer);
+    }
+    const after = active.type === 'circuit' ? active.turns : active.order;
+    const index = before.findIndex((item,i) => item !== after[i]);
+    const note = index < 0 ? 'Нечего передвигать.' : active.type === 'circuit'
+      ? 'Подсказка повернула одну плитку.' : 'Подсказка переставила одну запись.';
+    refresh(note);
+  }
+  layer.addEventListener('click', (event) => {
+    const node = event.target.closest?.('button');
+    if (!active || !node || node.disabled) return;
+    event.stopPropagation();
+    if (node.id === 'investigation-close' || node.id === 'investigation-cancel') close();
+    else if (node.id === 'investigation-check') check();
+    else if (node.id === 'investigation-hint') hint();
+    else if (active.type === 'circuit' && 'investigationTile' in node.dataset) {
+      const index = Number(node.dataset.investigationTile);
+      active.turns[index] = ((active.turns[index] || 0) + (event.shiftKey ? 3 : 1)) % 4;
+      refresh();
+    } else if (active.type === 'dossier' && 'investigationMove' in node.dataset) {
+      swap(Number(node.dataset.investigationIndex),Number(node.dataset.investigationMove));
+    }
+  });
+  document.addEventListener('keydown', (event) => {
+    if (!active) return;
+    if (event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return;
+    // Prevent Q/R/M/J and movement from reaching the underlying game.
+    event.stopImmediatePropagation();
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (!event.repeat) close();
+      return;
+    }
+    if (event.key === 'Tab') {
+      const choices = Array.from(shell.querySelectorAll('button:not(:disabled),summary')).filter(n => !n.closest('[hidden]'));
+      const here = choices.indexOf(document.activeElement);
+      if (here === -1 || (event.shiftKey ? here === 0 : here === choices.length-1)) {
+        event.preventDefault();
+        (event.shiftKey ? choices.at(-1) : choices[0])?.focus({preventScroll:true});
+      }
+      return;
+    }
+    const tile = event.target?.dataset?.investigationTile;
+    if (active.type === 'circuit' && tile != null && /^Arrow/.test(event.key)) {
+      event.preventDefault();
+      const columns = dimensions(active);
+      const map = {ArrowUp:-columns,ArrowDown:columns,ArrowLeft:-1,ArrowRight:1};
+      const to = Number(tile) + (map[event.key] || 0);
+      wires[to]?.node.focus({preventScroll:true});
+    }
+  },true);
+  return { open, close, isOpen: () => Boolean(active) };
+}
+
+return { createInvestigationUI };
+})();
+modules["save"] = (() => {
+// Keep the published key: an update on the same Pages origin opens v1 saves.
 const SAVE_KEY = 'pepelny-shtrek:v1';
+const LEGACY_BACKUP_KEY = 'pepelny-shtrek:legacy-backup';
+const SAVE_VERSION = 2;
+const HOME_SITE = 'lift-town';
+
+const plain = value => !!value && typeof value === 'object' && !Array.isArray(value);
+const cleanSite = value => typeof value === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(value) ? value : null;
+
+function decodeSave(raw) {
+  if (typeof raw !== 'string' || !raw.length || raw.length > 9_000_000) return null;
+  try {
+    const data = JSON.parse(raw);
+    if (!plain(data) || (data.version !== 1 && data.version !== SAVE_VERSION) ||
+        !plain(data.campaign) || !Number.isSafeInteger(data.seed)) return null;
+    const edits = data.mined;
+    return {
+      version: data.version, campaign: data.campaign, seed: data.seed >>> 0,
+      shaft: Number.isSafeInteger(data.shaft) && data.shaft >= 0 ? data.shaft : 0,
+      muted: data.muted === true, activeSite: cleanSite(data.activeSite) ?? HOME_SITE,
+      mined: Array.isArray(edits) || (plain(edits) && edits.v === 2) ? edits : null,
+    };
+  } catch { return null; }
+}
+
+function encodeSave({ campaign, seed, shaft, muted, activeSite, mined }) {
+  const edits = Array.isArray(mined) ? mined.length > 0
+    : plain(mined) && mined.v === 2 && (mined.home?.length || mined.cells?.length);
+  return JSON.stringify({
+    version: SAVE_VERSION, campaign, seed: seed >>> 0, shaft, muted: muted === true,
+    activeSite: cleanSite(activeSite) ?? HOME_SITE,
+    ...(edits ? { mined } : {}),
+  });
+}
+
+return { SAVE_KEY, LEGACY_BACKUP_KEY, SAVE_VERSION, HOME_SITE, decodeSave, encodeSave };
+})();
+modules["main"] = (() => {
+const { World, HARDNESS, MATERIAL_NAME } = modules["world"];
+const { Engine } = modules["engine"];
+const { Campaign } = modules["campaign"];
+const { createUI } = modules["ui"];
+const { createInvestigationUI } = modules["investigation-ui"];
+const { validateInvestigation } = modules["investigation"];
+const { SAVE_KEY, LEGACY_BACKUP_KEY, HOME_SITE, decodeSave, encodeSave } = modules["save"];
 const STEP = 1 / 60;
 const MAX_STEPS = 5;
 const RECALL_DELAYS = [2.8, 1.4, 0.7, 0.4];
@@ -2554,16 +5068,14 @@ const nextSeed = (seed, shaft) => {
   return ((n ^ (n >>> 16)) || 1) >>> 0;
 };
 
-function readSave() {
-  try {
-    const save = JSON.parse(localStorage.getItem(SAVE_KEY));
-    if (!save || save.version !== 1 || !save.campaign || !Number.isInteger(save.seed)) return null;
-    return save;
-  } catch { return null; }
+function readSaveText() {
+  try { return localStorage.getItem(SAVE_KEY); } catch { return null; }
 }
 
 function boot() {
-  const saved = readSave();
+  const rawSave = readSaveText();
+  const saved = decodeSave(rawSave);
+  let oldSnapshot = saved?.version === 1 ? rawSave : null;
   let campaign = new Campaign(saved?.campaign ?? null);
   let seed = (saved?.seed ?? randomSeed()) >>> 0;
   let shaft = Math.max(0, Number.isSafeInteger(saved?.shaft) ? saved.shaft : 0);
@@ -2583,6 +5095,9 @@ function boot() {
   let recallRemaining = 0;
   let recallDuration = 0;
   let lastDepth = 0;
+  let leftStation = false;
+  let tripDepth = 0;
+  let appliedGates = new Set();
   let lastDrillHint = -120;
   let pointer = {};
   let queuedDrill = null;
@@ -2597,6 +5112,7 @@ function boot() {
   const edges = { jumpPressed: false, pulsePressed: false };
 
   const ui = createUI({ onAction });
+  const investigation = createInvestigationUI({ onComplete: completeInvestigation });
   const canvas = ui.canvas;
   if (!canvas || typeof canvas.getContext !== 'function') throw Error('Canvas unavailable');
   const ctx = canvas.getContext('2d', { alpha: false });
@@ -2637,6 +5153,7 @@ function boot() {
     const old = view?.flashback?.id;
     stats = campaign.getStats();
     view = campaign.getView();
+    syncGates();
     hudDirty = true;
     if (view.flashback?.id && old !== view.flashback.id && screen === 'game') {
       clearInput();
@@ -2656,12 +5173,18 @@ function boot() {
     saveTimer = 0;
     if (screen !== 'game') return;
     try {
-      const mined = world.serializeMined?.();
-      localStorage.setItem(SAVE_KEY, JSON.stringify({
-        version: 1, seed, shaft, muted,
-        campaign: campaign.serialize(),
-        ...(mined?.length ? { mined } : {}),
+      if (oldSnapshot) {
+        try {
+          if (localStorage.getItem(LEGACY_BACKUP_KEY) === null) {
+            localStorage.setItem(LEGACY_BACKUP_KEY, oldSnapshot);
+          }
+        } catch { /* A full storage quota must not stop a normal save. */ }
+      }
+      localStorage.setItem(SAVE_KEY, encodeSave({
+        seed, shaft, muted, activeSite: siteId(),
+        campaign: campaign.serialize(), mined: world.serializeMined?.(),
       }));
+      oldSnapshot = null;
       hasSave = true;
       storageFailed = false;
     } catch {
@@ -2671,7 +5194,7 @@ function boot() {
   }
 
   function scheduleSave() {
-    if (!saveTimer && screen === 'game') saveTimer = setTimeout(saveNow, 350);
+    if (!saveTimer && screen === 'game') saveTimer = setTimeout(saveNow, 550);
   }
 
   function followCamera(snap = false, dt = STEP) {
@@ -2685,47 +5208,186 @@ function boot() {
     camera.y = Math.round(camY);
   }
 
-  function makeWorld(edits) {
+  function siteId() {
+    return world.activeSiteId ?? world.activeSite?.id ?? HOME_SITE;
+  }
+
+  function playerZone() {
+    const p = engine.player;
+    const region = world.getZoneAt?.(p.x + p.w / 2, p.y + p.h / 2);
+    return typeof region === 'string' ? region : region?.siteId ?? region?.id ?? siteId();
+  }
+
+  function syncGates() {
+    if (typeof world?.openGate !== 'function') return;
+    for (const item of view.openGates ?? []) {
+      const id = typeof item === 'string' ? item : item?.id;
+      if (!id || appliedGates.has(id)) continue;
+      if (world.openGate(id) !== false) appliedGates.add(id);
+    }
+  }
+
+  function resetExpedition() {
+    recallRemaining = recallDuration = lastDepth = tripDepth = 0;
+    leftStation = false;
+    lastDrillHint = simTick - 120;
+  }
+
+  function makeWorld(edits, restoreSite = HOME_SITE) {
     world = new World(seed, { level: view.endlessLevel || 0 });
-    if (Array.isArray(edits)) world.restoreMined?.(edits);
+    appliedGates = new Set();
+    if (edits) world.restoreMined?.(edits);
+    if (restoreSite !== siteId() && world.site?.(restoreSite) &&
+        (restoreSite === HOME_SITE || view.unlockedSites?.includes(restoreSite) ||
+          campaign.canTravel?.(restoreSite) === true)) {
+      world.activateSite?.(restoreSite);
+    }
+    syncGates();
     engine = new Engine(world);
     engine.respawn(stats);
-    recallRemaining = recallDuration = lastDepth = 0;
     simTick = 0;
-    lastDrillHint = -120;
+    resetExpedition();
     followCamera(true);
     hudDirty = true;
   }
 
   function nearShop() {
     const { x, y, w, h } = engine.player;
-    return Math.abs(x + w * 0.5 - world.shop.x) <= 25 &&
-           Math.abs(y + h * 0.5 - world.shop.y) <= 12;
+    const shop = world.shop;
+    return !!shop && Math.abs(x + w * 0.5 - shop.x) <= 25 &&
+           Math.abs(y + h * 0.5 - shop.y) <= 12;
   }
 
   function depth() {
     const p = engine.player;
-    return Math.max(0, Math.floor(p.y + p.h - (world.surfaceY ?? world.spawn.y + p.h)));
+    const floor = world.localSurfaceY ?? world.activeSite?.surfaceY ?? world.surfaceY ?? world.spawn.y + p.h;
+    return Math.max(0, Math.floor(p.y + p.h - floor));
   }
 
   function finale() {
-    return view.ended && !view.endlessLevel;
+    return view.needsFinale === true;
+  }
+
+  function arrive() {
+    const id = siteId();
+    handleEvent({ type: 'visit', zone: id, site: id, id });
+  }
+
+  function activeInteraction() {
+    const ids = view.interactionIds;
+    if (Array.isArray(ids) && !ids.length) return null;
+    return engine.getNearbyStorySite?.(ids) ?? null;
+  }
+
+  function interactionPrompt() {
+    const point = activeInteraction();
+    if (point) {
+      return {
+        kind: 'story', siteId: point.id,
+        label: view.storyInteraction?.panelId ? 'Разобрать улику' : point.prompt ?? point.label ?? point.name ?? 'Изучить улику',
+        x: point.x, y: point.y,
+      };
+    }
+    return nearShop() ? { kind: 'shop', label: 'Мастерская', siteId: siteId() } : null;
+  }
+
+  function canTravelHere() {
+    return screen === 'game' && nearShop() && !paused && !shopOpen && !investigation.isOpen() && !view.flashback && !finale();
+  }
+
+  function travel(id) {
+    if (!canTravelHere()) {
+      notify('Пересадка у подъёмника. R — вернуться с грузом.');
+      return;
+    }
+    if (id === siteId()) return;
+    if (typeof id !== 'string' || !world.site?.(id)) {
+      notify('Этой станции нет в атласе.');
+      return;
+    }
+    const outcome = campaign.action('travel', id);
+    if (!outcome?.ok) {
+      notify(outcome?.message || 'Путь пока закрыт. Продолжи расследование.');
+      return;
+    }
+    const destination = world.activateSite?.(id);
+    if (!destination) {
+      notify('Не удалось переключить станцию.');
+      return;
+    }
+    syncGates();
+    if (typeof engine.enterSite === 'function') engine.enterSite(stats);
+    else {
+      const hp = engine.player.hp;
+      engine = new Engine(world);
+      engine.respawn(stats);
+      engine.player.hp = clamp(hp, 1, stats.maxHp);
+    }
+    clearInput();
+    resetExpedition();
+    followCamera(true);
+    refresh();
+    arrive();
+    if (!view.flashback) notify(outcome.message || ('Прибытие: ' + (destination.name ?? id)));
+    sound('teleport');
+    saveNow();
+  }
+
+  function recordReturn(via) {
+    if (!leftStation && via !== 'recall') return;
+    const zone = siteId();
+    const cargo = view.inventory.filter(item => item.count > 0).map(({ id, count }) => ({ id, count }));
+    const maxDepth = tripDepth;
+    leftStation = false;
+    tripDepth = 0;
+    handleEvent({ type: 'return', zone, site: zone, id: zone, via, count: view.bagUsed, cargo, depth: maxDepth, peakDepth: maxDepth });
   }
 
   function frozen() {
-    return screen !== 'game' || paused || shopOpen || !!view.flashback || finale() || !!ui.isLocalModalOpen?.();
+    return screen !== 'game' || paused || shopOpen || investigation.isOpen() || !!view.flashback || finale() || !!ui.isLocalModalOpen?.();
+  }
+
+  function handleStoryInteraction(proof) {
+    const event = engine.interact?.(view.storyInteraction ?? view.interactionIds);
+    if (event?.ok === false) {
+      notify(event.message);
+      return true;
+    }
+    if (!event?.type) return false;
+    if (event.message) notify(event.message);
+    if (proof) handleEvent({ ...event, panelProof: proof.id, panelSolution: proof });
+    else handleEvent(event);
+    clearInput();
+    scheduleSave();
+    return true;
+  }
+
+  function completeInvestigation(id, proof) {
+    if (screen !== 'game' || paused || shopOpen || view.flashback || finale() ||
+        view.storyInteraction?.panelId !== id || !validateInvestigation(id, proof)) return;
+    if (!activeInteraction() || !handleStoryInteraction(proof)) notify('Вернись к рабочей панели.');
   }
 
   function interact() {
-    if (screen !== 'game' || paused || view.flashback || finale()) return;
+    if (screen !== 'game' || paused || investigation.isOpen() || view.flashback || finale()) return;
     if (shopOpen) {
       shopOpen = false;
       clearInput();
       hudDirty = true;
       return;
     }
+    const point = activeInteraction();
+    if (point) {
+      const panel = view.storyInteraction?.panelId;
+      if (panel) {
+        clearInput();
+        if (!investigation.open(panel)) notify('Эта рабочая панель недоступна.');
+        return;
+      }
+      if (handleStoryInteraction()) return;
+    }
     if (!nearShop()) {
-      notify('Мастерская у подъёмника на поверхности. R — маяк.');
+      notify('Мастерская у подъёмника. R — маяк, M — атлас.');
       return;
     }
     shopOpen = true;
@@ -2759,7 +5421,8 @@ function boot() {
     }
     followCamera(true);
     sound('teleport');
-    notify('Груз цел. E — продать его в мастерской.');
+    recordReturn('recall');
+    if (!view.flashback) notify('Ты у подъёмника. Груз цел.');
     scheduleSave();
   }
 
@@ -2770,7 +5433,11 @@ function boot() {
       screen = 'game';
       clearInput();
       sound('start');
-      if (!view.flashback && !finale()) notify('Копай вправо от мастерской. E — открыть магазин.');
+      arrive();
+      if (!view.flashback && !finale()) {
+        if (oldSnapshot) notify('Старый прогресс сохранён. Новое расследование открывается в журнале.', 5);
+        else notify('E — говорить и осматривать. M — атлас, J — журнал.');
+      }
       saveNow();
       hudDirty = true;
       return;
@@ -2787,7 +5454,11 @@ function boot() {
       screen = 'title';
       if (saveTimer) clearTimeout(saveTimer);
       saveTimer = 0;
-      try { localStorage.removeItem(SAVE_KEY); } catch {}
+      try {
+        localStorage.removeItem(SAVE_KEY);
+        localStorage.removeItem(LEGACY_BACKUP_KEY);
+      } catch {}
+      oldSnapshot = null;
       seed = randomSeed();
       shaft = 0;
       hasSave = paused = shopOpen = false;
@@ -2800,7 +5471,7 @@ function boot() {
     }
     if (screen !== 'game') return;
     if (type === 'togglePause') {
-      if (view.flashback || finale()) return;
+      if (investigation.isOpen() || view.flashback || finale()) return;
       if (shopOpen) shopOpen = false;
       else paused = !paused;
       clearInput();
@@ -2810,6 +5481,7 @@ function boot() {
     }
     if (type === 'interact') { interact(); return; }
     if (type === 'recall') { recall(); return; }
+    if (type === 'travel') { travel(id); return; }
     if (type === 'closeShop') {
       shopOpen = false;
       clearInput();
@@ -2821,7 +5493,7 @@ function boot() {
     } else if (type === 'dismiss-flashback') {
       if (!view.flashback) return;
     } else if (type === 'start-endless') {
-      if (!finale() || view.flashback) return;
+      if ((!finale() && !view.canStartEndless) || view.flashback) return;
     } else return;
 
     const outcome = campaign.action(type, id);
@@ -2841,6 +5513,7 @@ function boot() {
         seed = nextSeed(seed, shaft);
         shopOpen = paused = false;
         makeWorld();
+        arrive();
         sound('teleport');
       }
       clearInput();
@@ -2850,20 +5523,18 @@ function boot() {
 
   function handleEvent(event) {
     if (!event?.type) return;
-    if (event.type === 'pulse' || event.type === 'damage') {
-      sound(event.type);
-      return;
-    }
-    const outcome = campaign.handle(event);
+    if (event.type === 'pulse' || event.type === 'damage') sound(event.type);
+    const details = { ...event, zone: event.zone ?? playerZone(), site: event.site ?? siteId() };
+    const outcome = campaign.handle(details);
     refresh();
     if (outcome?.message) notify(outcome.message);
     if (event.type === 'resource' && outcome?.ok !== false) sound('mine');
     if (event.type === 'room' && !outcome?.message) {
-      const room = world.rooms.find(item => item.id === event.id);
+      const room = world.rooms?.find(item => item.id === event.id) ?? world.getRoomsNear?.(engine.player.x, engine.player.y, 128)?.find(item => item.id === event.id);
       if (room?.name) notify('Открыто: ' + room.name, 2.6);
     }
     if (event.type === 'death') {
-      recallRemaining = 0;
+      resetExpedition();
       engine.respawn(stats);
       followCamera(true);
       clearInput();
@@ -2904,22 +5575,34 @@ function boot() {
       lastDepth = Math.floor(currentDepth / 8) * 8;
       handleEvent({ type: 'depth', depth: currentDepth });
     }
+    if (!nearShop()) {
+      leftStation = true;
+      tripDepth = Math.max(tripDepth, currentDepth);
+    } else if (leftStation && recallRemaining <= 0) recordReturn('walk');
 
     if (recallRemaining > 0) {
       recallRemaining = Math.max(0, recallRemaining - STEP);
       if (recallRemaining <= 0) finishRecall();
     }
     // Liquids and loose material move at 30 Hz; collisions and controls run at 60 Hz.
-    if (simTick % 2 === 0) world.step({ x: camera.x - 14, y: camera.y - 14, w: camera.w + 28, h: camera.h + 28 });
-    if (simTick % 180 === 0) scheduleSave();
+    if (simTick % 2 === 0) {
+      const physics = world.step({ x: camera.x - 14, y: camera.y - 14, w: camera.w + 28, h: camera.h + 28 });
+      if (Array.isArray(physics)) for (const event of physics) handleEvent(event);
+    }
+    if (simTick % 480 === 0) scheduleSave();
   }
 
   function state(now) {
+    const prompt = interactionPrompt();
+    const canTravel = canTravelHere();
     return {
       screen, paused, shopOpen, nearShop: nearShop(), player: engine.player,
       campaign: view, depth: depth(), toast: now < toastUntil ? toast : '',
       frame: visualFrame, hasSave, muted, seed, shaft,
-      canNextMine: view.canNextMine !== false && view.bagUsed === 0,
+      atlas: world.atlas, currentSiteId: siteId(), canTravel,
+      travelReason: canTravel ? '' : 'Пересадка доступна на поверхности у подъёмника.',
+      nearStoryInteraction: prompt?.kind === 'story', interactionPrompt: prompt,
+      canNextMine: view.canNextMine === true && view.bagUsed === 0,
       pulseRemaining: engine.pulseRemaining ?? 0, pulseDuration: engine.pulseDuration ?? stats.pulseCooldown,
       recallRemaining, recallDuration,
       aimScreenX: pointer.aimX ?? null, aimScreenY: pointer.aimY ?? null,
@@ -2977,7 +5660,7 @@ function boot() {
     }
   }
 
-  makeWorld(saved?.mined);
+  makeWorld(saved?.mined, saved?.activeSite);
   window.addEventListener('pagehide', saveNow);
   window.addEventListener('blur', clearInput);
   document.addEventListener('visibilitychange', () => {
