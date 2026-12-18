@@ -1746,3 +1746,116 @@ body:has(#game-shell[data-screen="game"]:not(.touch-ui)) {
   #game-shell:not(.touch-ui) { --desk-footer-h: 53px; --desk-hud-h: 37px; }
 }
 }
+
+/* navigation.css */
+/* Optional story navigation; stage paint and controls stay unchanged when OFF. */
+.story-nav {
+  position: absolute;
+  z-index: 2;
+  inset: 0;
+  pointer-events: none;
+}
+.story-nav-status {
+  position: absolute;
+  top: clamp(76px, 14vh, 126px);
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 3px 7px;
+  max-width: min(310px, 52%);
+  padding: 4px 7px;
+  border: 1px solid #598978;
+  border-radius: 4px;
+  background: #182b27f0;
+  color: #c8eee2;
+  font-size: 12px;
+  line-height: 1.22;
+}
+.story-nav-status > span { font-weight: 750; color: #a0e7cf; }
+.story-nav-status > strong { font-weight: 640; }
+.story-nav-status[data-state="unknown"] { border-color: #7f7464; background: #262322ef; color: #f1ded0; }
+.story-nav-status[data-state="unknown"] > span { color: #e6cdab; }
+.story-nav-arrow {
+  position: absolute;
+  left: var(--nav-x, 50%);
+  top: var(--nav-y, 50%);
+  transform: translate(-50%, -50%);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  max-width: min(185px, 46%);
+  padding: 4px 7px;
+  border: 1px solid #92d8be;
+  border-radius: 4px;
+  background: #18302cf7;
+  color: #e3fcf3;
+  box-shadow: 0 2px 9px #100b168c;
+  font-size: clamp(11px, .88vw, 14px);
+  font-weight: 720;
+  line-height: 1.14;
+}
+.story-nav-arrow .story-nav-glyph {
+  flex: 0 0 auto;
+  transform: rotate(var(--nav-angle, 0deg));
+  color: #9ce5c9;
+}
+.story-nav-arrow span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.story-nav-arrow[data-mode="travel"] { border-color: #dfbb84; background: #3a2b23f7; color: #fff3df; }
+.story-nav-arrow[data-mode="travel"] .story-nav-glyph { color: #ffd59a; }
+.story-nav-arrow[data-presentation="marker"] { border-style: dashed; }
+.story-nav-setting { margin-top: 13px; padding-top: 10px; border-top: 1px solid var(--line-soft); }
+.story-nav-setting .story-arrows-toggle { width: 100%; justify-content: space-between; gap: 9px; text-align: left; }
+.story-arrows-toggle > b {
+  padding: 4px 7px;
+  border: 1px solid #7b616b;
+  border-radius: 4px;
+  color: #ead2c8;
+  background: #3f303a;
+  font: 760 11px/1.1 var(--mono);
+}
+.story-arrows-toggle[aria-checked="true"] > b { border-color: #7cbea9; color: #d6f8e9; background: #285045; }
+.story-nav-setting p { margin: 5px 0 0; color: var(--subtle); font-size: 12px; line-height: 1.4; }
+.sealed-samples-note { margin: 8px 0 0; color: var(--subtle); font-size: 12px; }
+.atlas-pin[data-state="available"] { color: #c5b5bd; }
+.atlas-row[data-state="available"] span { color: var(--subtle); }
+.atlas-row[data-state="visited"] small { color: var(--teal); }
+.atlas-row[data-checkpoint="true"] small { font-weight: 750; }
+#game-shell.touch-ui[data-screen="game"] .story-nav-status {
+  top: auto;
+  left: max(8px, var(--edge-left));
+  bottom: calc(var(--edge-bottom) + var(--stick-size) + 8px);
+  transform: none;
+  max-width: min(44%, 164px);
+  font-size: 11px;
+}
+#game-shell.touch-ui[data-screen="game"] #extract-status:not([hidden]) ~ .story-nav .story-nav-status {
+  bottom: calc(var(--edge-bottom) + var(--stick-size) + 54px);
+}
+#game-shell.touch-ui[data-screen="game"] .story-nav-arrow {
+  max-width: min(146px, 43%);
+  padding: 4px 6px;
+  font-size: 11px;
+}
+#game-shell:not(.touch-ui) ~ #dialog-layer .story-nav-setting p { font-size: var(--desk-modal-small, 14px); }
+@media (max-height: 450px) and (orientation: landscape) {
+  #game-shell:not(.touch-ui) .story-nav-status { top: 59px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .story-nav, .story-nav * { animation: none !important; transition: none !important; }
+}
+
+@media (orientation: portrait), (max-width: 547px) {
+  #game-shell.touch-ui[data-screen="game"] #shop-prompt:not([hidden]) ~ .story-nav .story-nav-status {
+    bottom: calc(var(--edge-bottom) + max(var(--stick-size) + 56px,
+      var(--action-size) + var(--utility-size) + 2 * var(--action-gap) + 49px));
+  }
+}
+#game-shell.touch-ui[data-screen="game"] .story-nav-arrow > span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}

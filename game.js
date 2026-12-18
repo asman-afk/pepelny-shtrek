@@ -697,7 +697,7 @@ function homeLayout(home, sector) {
     siteId:id, legacyId:r.id,
   }));
   const approach = rooms[0], deep = rooms[1] ?? approach, exit=rooms[2] ?? deep;
-  // The logical home does not change a single old terrain cell or legacy index.
+  // Keep the old home rooms, save indexing and all interior landmarks.
   const a=point('shift-board',id,biome,deep,deep.spawnX+11,'Доска смен');
   const b=point(id+'-relay',id,biome,approach,approach.spawnX+8,RELAY_NAMES[0]);
   const c=point(id+'-exit',id,biome,exit,exit.spawnX+8,EXIT_NAMES[0]);
@@ -826,8 +826,137 @@ function authoredLayout(n, seed, level, sector) {
   return {site,floor,ceiling,branchF,branchC,features,bounds,seed,level,number:n};
 }
 
+const ROAD_EDGES = [
+  ['lift-town','ash-steppe'], ['ash-steppe','glass-cistern'], ['glass-cistern','echo-quarry'],
+  ['root-fault','iron-ridge'], ['iron-ridge','frost-depot'], ['frost-depot','brine-docks'],
+  ['shaft-six','archive-ring'], ['archive-ring','council-spire'],
+  ['root-fault','ash-steppe'], ['archive-ring','frost-depot'],
+];
+const FORK_CLEARANCE = 22;
+
+function districtTail(home,plan) {
+  if(!plan){
+    let x=HOME_WIDTH-1;
+    while(x>3&&home._floor[x]<0)x--;
+    return {x,y:home._floor[x]};
+  }
+  let i=plan.floor.length-1;
+  while(i>0&&plan.floor[i]<0)i--;
+  return {x:plan.bounds.x+i,y:plan.bounds.y+plan.floor[i]};
+}
+function districtPortal(site,side,home,plan) {
+  const p=side==='east'?districtTail(home,plan):{x:site.bounds.x+7,y:site.surfaceY};
+  return {...p,side,siteId:site.id};
+}
+function buildRoads(seed,home,sites,plans) {
+  const bySite=new Map(sites.map(s=>[s.id,s])), byChunk=new Map(), geometry=new Map(), roads=[];
+  for(const s of sites)s.entries=[];
+  for(const [a,b] of ROAD_EDGES){
+    const from=bySite.get(a),to=bySite.get(b),pa=districtPortal(from,'east',home,plans.get(a)),pb=districtPortal(to,'west',home,plans.get(b));
+    const x0=pa.x, x1=pb.x, n=x1-x0+1, id=a+'--'+b;
+    const phase=(seedAt(seed,x0,pb.y)&255)/31, floor=new Int16Array(n), roof=new Int16Array(n);
+    let previous=pa.y, distance=0;
+    const points=[];
+    for(let j=0;j<n;j++){
+      const x=x0+j, t=j/Math.max(1,n-1), lift=Math.min(1,j/125,(n-1-j)/125);
+      const curve=lift*(7*Math.sin(x*.0049+phase)+3*Math.sin(x*.017+phase));
+      const f=clamp(Math.round(pa.y+(pb.y-pa.y)*t+curve),previous-1,previous+1);
+      floor[j]=f;
+      // Brief vaulted sections and cracks break up the transit tunnel without
+      // changing its footpath or flattening the terrain even a screen away.
+      const dome=Math.max(0,Math.sin(x*.0083+phase))**8;
+      roof[j]=f-(29+Math.round(5*Math.sin(x*.023+phase)**2+dome*15));
+      if(j>0)distance+=Math.hypot(1,f-previous);
+      if(j===0||j===n-1||j%384===0)points.push({x,y:f});
+      previous=f;
+    }
+    const endpoints=[pa,pb], route={id,from:a,to:b,distance:Math.round(distance),path:points,points,endpoints,egress:endpoints};
+    for(const [site,p] of [[from,pa],[to,pb]]){
+      let entry=site.entries.find(e=>e.side===p.side);
+      if(!entry){entry={...p,id:site.id+'-'+p.side,routes:[]};site.entries.push(entry);}
+      entry.routes.push(id);
+    }
+    const strip={route,x0,x1,floor,roof};
+    geometry.set(id,strip);roads.push(route);
+    for(let cx=Math.floor(x0/C);cx<=Math.floor(x1/C);cx++){
+      let lo=PLANET_HEIGHT,hi=0;
+      for(let x=Math.max(x0,cx*C);x<=Math.min(x1,(cx+1)*C-1);x++){
+        lo=Math.min(lo,roof[x-x0]-3);hi=Math.max(hi,floor[x-x0]+4);
+      }
+      for(let cy=Math.floor(lo/C);cy<=Math.floor(hi/C);cy++){
+        const key=planetChunkKey(cx,cy), row=byChunk.get(key);
+        if(row)row.push(strip);else byChunk.set(key,[strip]);
+      }
+    }
+  }
+  return {roads,byChunk,geometry};
+}
+
+function softenHomeSeams(home,route) {
+  // Global left and top remain world edges. The old right and bottom walls
+  // are internal now: make them ordinary rock, not invisibly unmineable.
+  home._interior=(x,y)=>x>=3&&x<HOME_WIDTH&&y>=0&&y<HOME_HEIGHT;
+  for(let y=0;y<HOME_HEIGHT;y++){
+    const from=y>=HOME_HEIGHT-4?3:HOME_WIDTH-3;
+    for(let x=from;x<HOME_WIDTH;x++){
+      const i=y*HOME_WIDTH+x;
+      if(home._cells[i]===M.BEDROCK){
+        const adjacent=home._cells[Math.min(HOME_HEIGHT-5,y)*HOME_WIDTH+Math.min(HOME_WIDTH-4,x)];
+        home._replace(i,adjacent===M.AIR||adjacent===M.DIRT?adjacent:M.ROCK);
+      }
+    }
+  }
+  if(!route)return;
+  for(let x=route.x0+1;x<HOME_WIDTH;x++){
+    const j=x-route.x0,f=route.floor[j], r=route.roof[j];
+    for(let y=r;y<f;y++)home._replace(y*HOME_WIDTH+x,M.AIR);
+    for(let y=f;y<f+4;y++)home._replace(y*HOME_WIDTH+x,M.ROCK);
+    home._floor[x]=f;
+  }
+}
+
+function carveRoadChunk(x0,y0,cell,strips) {
+  if(!strips?.length)return;
+  const samples=[], lanes=[];
+  for(let dx=0;dx<C;dx++){
+    const x=x0+dx; samples.length=lanes.length=0;
+    for(const s of strips){
+      if(x<s.x0||x>s.x1)continue;
+      const j=x-s.x0;
+      samples.push([s.floor[j],s.roof[j]]);
+    }
+    if(!samples.length)continue;
+    samples.sort((a,b)=>a[0]-b[0]);
+    for(const [floor,roof] of samples){
+      const top=lanes[lanes.length-1];
+      if(top&&floor-top[0]<FORK_CLEARANCE){
+        top[0]=floor;top[1]=Math.min(top[1],roof);
+      }else lanes.push([floor,top?Math.max(roof,top[0]+3):roof]);
+    }
+    for(const [floor,roof] of lanes) {
+      for(let y=Math.max(roof,y0);y<Math.min(floor,y0+C);y++){
+        if(x<HOME_WIDTH&&y<HOME_HEIGHT)continue;
+        const i=(y-y0)*C+dx;
+        if(cell[i]!==M.BEDROCK)cell[i]=M.AIR;
+      }
+      // Natural slabs are still mineable. Leave liquids/cavities beside the
+      // track intact; only the walkable route and the narrow retaining lip are authored.
+      for(let y=Math.max(floor,y0);y<Math.min(floor+3,y0+C);y++){
+        if(x<HOME_WIDTH&&y<HOME_HEIGHT)continue;
+        const i=(y-y0)*C+dx;
+        if(cell[i]!==M.BEDROCK)cell[i]=M.ROCK;
+      }
+      for(let y=Math.max(roof-2,y0);y<Math.min(roof,y0+C);y++){
+        if(x<HOME_WIDTH&&y<HOME_HEIGHT)continue;
+        const i=(y-y0)*C+dx,m=cell[i];
+        if(m===M.WATER||m===M.LAVA||m===M.SAND||m===M.ASH)cell[i]=M.ROCK;
+      }
+    }
+  }
+}
+
 function planPlanet(seed, level, home) {
-  const sectors=[], sites=[], layoutByChunk=new Map();
+  const sectors=[], sites=[], layoutByChunk=new Map(), plans=new Map();
   for(const [n,record] of RECORDS.entries()){
     const [id,name,biome,story]=record;
     const x=(n%COLUMNS)*(PLANET_WIDTH/COLUMNS), colW=PLANET_WIDTH/COLUMNS;
@@ -844,9 +973,12 @@ function planPlanet(seed, level, home) {
         layoutByChunk.set(planetChunkKey(cx,cy),plan);
       }
     }
-    sites.push(plan.site);
+    sites.push(plan.site);plans.set(plan.site.id,plan);
   }
-  return {atlas:{width:PLANET_WIDTH,height:PLANET_HEIGHT,planetSurfaceY:PLANET_SURFACE,sectors,sites},layoutByChunk};
+  const {roads,byChunk,geometry}=buildRoads(seed,home,sites,plans);
+  softenHomeSeams(home,geometry.get('lift-town--ash-steppe'));
+  return {atlas:{width:PLANET_WIDTH,height:PLANET_HEIGHT,planetSurfaceY:PLANET_SURFACE,sectors,sites,routes:roads},
+    layoutByChunk, roadByChunk:byChunk, roadGeometry:geometry};
 }
 
 function regionalStone(x,y,sector,seed,tape,featureHash){
@@ -867,7 +999,7 @@ function regionalStone(x,y,sector,seed,tape,featureHash){
   return (featureHash&255)<4 ? M.COAL : M.ROCK;
 }
 
-function generatePlanetChunk(cx,cy,cell,style,seed,level,sectors,plan) {
+function generatePlanetChunk(cx,cy,cell,style,seed,level,sectors,plan,strips=null) {
   const x0=cx*C, y0=cy*C, sec=sectors[sectorIndexAt(x0+C/2,y0+C/2)];
   const geo=seedAt(seed^planetMix(Math.min(999,level)*31337),cx,cy);
   const ambient=(geo&15)===7 && y0>128;
@@ -903,8 +1035,7 @@ function generatePlanetChunk(cx,cy,cell,style,seed,level,sectors,plan) {
       cell[i]=m;
     }
   }
-  if(!plan)return;
-  for(const q of plan.features){
+  for(const q of plan?.features??[]){
     if(q.x+q.w<=x0||q.x>=x0+C||q.y+q.h<=y0||q.y>=y0+C)continue;
     for(let y=Math.max(y0,q.y);y<Math.min(y0+C,q.y+q.h);y++){
       for(let x=Math.max(x0,q.x);x<Math.min(x0+C,q.x+q.w);x++){
@@ -925,6 +1056,7 @@ function generatePlanetChunk(cx,cy,cell,style,seed,level,sectors,plan) {
       }
     }
   }
+  carveRoadChunk(x0,y0,cell,strips);
 }
 
 return { PLANET_WIDTH, PLANET_HEIGHT, PLANET_SURFACE, CHUNK_SIZE, HOME_ID, HOME_WIDTH, HOME_HEIGHT, planetMix, planetChunkKey, sectorIndexAt, planPlanet, generatePlanetChunk };
@@ -1228,7 +1360,7 @@ function closestRect(x,y,r,rad){
 
 /**
  * Sparse planetary grid. The original home delegates to LegacyWorld, preserving
- * all old locations, terrain bits, and 768-wide save indices.
+ * all old locations and 768-wide save indices; only its internal seams open.
  * For tiny physics fixtures prefer LegacyWorld or pass width/height explicitly.
  */
 class World{
@@ -1260,11 +1392,12 @@ class World{
     home._replace=(i,m,age)=>{
       const before=home._cells[i];
       replace(i,m,age);
-      if(before!==m&&this._homeArt.size)this._noteHomeArt(i,m);
+      if(before!==m&&(this._homeArt.size||this._chunks.size))this._noteHomeArt(i,m);
     };
-    const {atlas,layoutByChunk}=planPlanet(this._seed,this.level,this._legacy);
+    const {atlas,layoutByChunk,roadByChunk,roadGeometry}=planPlanet(this._seed,this.level,this._legacy);
     this.atlas=atlas;this.sites=atlas.sites;this.sectors=atlas.sectors;
     this._layout=layoutByChunk;
+    this._roads=roadByChunk;this._roadGeometry=roadGeometry;
     this._siteById=new Map(this.sites.map(s=>[s.id,s]));
     this.storyPoints=this.sites.flatMap(s=>s.storySites);
     this.points=this.sites.flatMap(s=>[s.station,...s.storySites]);
@@ -1280,6 +1413,34 @@ class World{
   getZoneAt(x,y){return this.sectors[sectorIndexAt(finite(x,0),finite(y,0))];}
   getBiomeAt(x,y){return this.getZoneAt(x,y).biome;}
   siteAt(x,y){return this.sites.find(s=>withinRect(x,y,s.bounds))||null;}
+  getPhysicalSiteAt(x,y){return this.siteAt(x,y);}
+  getStationAt(x,y,radius=28){
+    if(!Number.isFinite(x)||!Number.isFinite(y)||!(radius>=0))return null;
+    let best=null,d2=radius*radius;
+    for(const s of this.sites){
+      const t=s.station, d=(t.x-x)**2+(t.y-y)**2;
+      if(d<=d2){best=t;d2=d;}
+    }
+    return best;
+  }
+  getRouteFloor(id,x){
+    const s=this._roadGeometry.get(id);
+    if(!s||!Number.isFinite(x))return null;
+    const j=Math.round(x)-s.x0;
+    return j>=0&&j<s.floor.length?s.floor[j]:null;
+  }
+  getRouteAt(x,y,radius=45){
+    if(!this._valid(x,y))return null;
+    let best=null, gap=radius;
+    const refs=this._roads.get(planetChunkKey(Math.floor(x/C),Math.floor(y/C)))??[];
+    for(const ref of refs){
+      const j=Math.floor(x)-ref.x0;
+      if(j<0||j>=ref.floor.length)continue;
+      const d=Math.abs(ref.floor[j]-y);
+      if(d<=gap){best=ref.route;gap=d;}
+    }
+    return best;
+  }
   getRoomsNear(x,y,radius=180){return this._rooms.filter(r=>closestRect(x,y,r,radius));}
   getSitesNear(x,y,radius=48){return this.points.filter(p=>(x-p.x)**2+(y-p.y)**2<=radius**2);}
   activateSite(id){
@@ -1297,7 +1458,7 @@ class World{
       evictedChunks:this._evicted, minedCells:this._mined.size, editLimit:MAX_EDITS,
       droppedEdits:this._droppedEdits,
       scratchCells:this._sim?.width*this._sim?.height||0,
-      homeArtChunks:this._homeArt.size,
+      homeArtChunks:this._homeArt.size, corridorIndexChunks:this._roads.size,
     };
   }
   get stats(){return this.debugStats();}
@@ -1317,7 +1478,7 @@ class World{
     }
     const a=new Uint8Array(NC),style=new Uint8Array(NC);
     const sector=sectorIndexAt(cx*C+C/2,cy*C+C/2);
-    generatePlanetChunk(cx,cy,a,style,this._seed,this.level,this.sectors,this._layout.get(key));
+    generatePlanetChunk(cx,cy,a,style,this._seed,this.level,this.sectors,this._layout.get(key),this._roads.get(key));
     const initial=a.slice(),life=new Uint8Array(NC);
     for(let i=0;i<NC;i++)life[i]=LIFE[a[i]]||0;
     const mined=this._mineByChunk.get(key);
@@ -1467,17 +1628,31 @@ class World{
     const x0=Math.max(0,Math.floor(x)),y0=Math.max(0,Math.floor(y));
     const x1=Math.min(this.width,Math.ceil(x+w)),y1=Math.min(this.height,Math.ceil(y+h));
     if(x1<=x0||y1<=y0)return [];
-    if(x0<HOME_WIDTH&&y0<HOME_HEIGHT){
-      this._legacy.step({x:x0,y:y0,w:Math.min(x1,HOME_WIDTH)-x0,h:Math.min(y1,HOME_HEIGHT)-y0});
-      if(x1<=HOME_WIDTH&&y1<=HOME_HEIGHT)return [];
+    // Only use the fast old-world routine wholly inside its old simulation
+    // boundary. Mix silt/water across both open seams in the same tick.
+    const home=this._legacy, homeX1=Math.min(x1,HOME_WIDTH), homeY1=Math.min(y1,HOME_HEIGHT);
+    const includesHome=x0<homeX1&&y0<homeY1;
+    if(includesHome&&x1<=HOME_WIDTH-3&&y1<=HOME_HEIGHT-4){
+      home.step({x:x0,y:y0,w:x1-x0,h:y1-y0});
+      return [];
     }
     this._pin++;
     const events=[];
     try{
       const parts=this._parts(x0,y0,x1,y1);
-      if(!parts.some(p=>p.q.mobile))return events;
+      let mobileHome=false;
+      if(includesHome)for(let ry=y0;ry<homeY1&&!mobileHome;ry++)mobileHome=home._activeRows[ry]>0;
+      if(!mobileHome&&!parts.some(p=>p.q.mobile))return events;
       const a=this._scratch(x1-x0,y1-y0);
       const W=a.width,N=a._cells;
+      if(includesHome)for(let ry=y0;ry<homeY1;ry++){
+        const from=ry*HOME_WIDTH+x0,end=from+homeX1-x0,to=(ry-y0)*W+3;
+        N.set(home._cells.subarray(from,end),to);
+        if(home._activeRows[ry]){
+          a._life.set(home._life.subarray(from,end),to);
+          for(let i=from;i<end;i++)a._activeRows[ry-y0]+=MOBILE[home._cells[i]];
+        }
+      }
       for(const p of parts) {
         const {q,bx,by,left,top,right,bottom}=p;
         for(let ry=top;ry<bottom;ry++){
@@ -1497,6 +1672,14 @@ class World{
       a._tick=this._tick; a.surfaceY=PLANET_SURFACE-y0;
       a.step({x:3,y:0,w:x1-x0,h:y1-y0});
       this._tick=a._tick;
+      if(includesHome)for(let ry=y0;ry<homeY1;ry++){
+        let from=(ry-y0)*W+3,to=ry*HOME_WIDTH+x0;
+        const end=from+homeX1-x0;
+        for(;from<end;from++,to++){
+          const m=N[from],age=a._life[from];
+          if(m!==home._cells[to]||age!==home._life[to])home._replace(to,m,age);
+        }
+      }
       for(const p of parts) {
         const {q,bx,by,left,top,right,bottom}=p;
         for(let ry=top;ry<bottom;ry++){
@@ -1534,8 +1717,10 @@ class World{
     r.x1=Math.min(C,Math.max(r.x1,x+pad+1));r.y1=Math.min(C,Math.max(r.y1,y+pad+1));
   }
   _artDirty(cx,cy,x,y) {
-    const p=this._chunks.get(planetChunkKey(cx,cy));
+    const key=planetChunkKey(cx,cy);
+    const p=this._chunks.get(key),home=this._homeArt.get(key);
     if(p){p.edgeDirty=true;this._artRect(p,x,y,0);}
+    if(home){home.edgeDirty=true;this._artRect(home,x,y,0);}
   }
   _noteHomeArt(i,m){
     const y=Math.floor(i/HOME_WIDTH),x=i-y*HOME_WIDTH,cx=Math.floor(x/C),cy=Math.floor(y/C);
@@ -1547,6 +1732,7 @@ class World{
     }
     if(dx===0&&cx>0)this._dirtyHome(cx-1,cy,C-1,dy);
     else if(dx===C-1&&x+1<HOME_WIDTH)this._dirtyHome(cx+1,cy,0,dy);
+    else if(x===HOME_WIDTH-1)this._artDirty(cx+1,cy,0,dy);
     if(dy===0&&cy>0)this._dirtyHome(cx,cy-1,dx,C-1);
     else if(dy===C-1&&y+1<HOME_HEIGHT)this._dirtyHome(cx,cy+1,dx,0);
   }
@@ -1713,6 +1899,7 @@ class Engine {
     this._roomEnemies = new Map();
     this._localRooms = [];
     this._roomBucket = "";
+    this.checkpoint = null;
     this.tick = 0;
     this.time = 0;
     this.fxSeed = 0x3bc2bded;
@@ -1808,18 +1995,23 @@ class Engine {
 
   _spawnPoint() {
     const p = this.player;
-    const { x, y } = this.world.spawn;
+    const { x, y } = this.checkpoint || this.world.spawn;
+    let firstSafe = null;
     for (let radius = 0; radius <= 24; radius++) {
       for (const [dx, dy] of radius
         ? [[0, -radius], [-radius, 0], [radius, 0], [-radius, -radius], [radius, -radius]]
         : [[0, 0]]) {
-        if (this._collides(p, x + dx, y + dy)) continue;
-        const zone = this._liquids({ x: x + dx, y: y + dy, w: W, h: H });
-        if (zone.fire || zone.lava) continue;
-        return { x: x + dx, y: y + dy };
+        const spot = { x: x + dx, y: y + dy };
+        if (!this._withinWorld(spot) || this._collides(p, spot.x, spot.y)) continue;
+        const zone = this._liquids({ ...spot, w: W, h: H });
+        if (zone.fire || zone.lava || zone.steam >= 5) continue;
+        if (this._collides(p, spot.x, spot.y + 0.26)) return spot;
+        firstSafe ??= spot;
       }
     }
-    return { x, y };
+    // A player may mine the floor directly below a station. Prefer the
+    // nearest dry supported edge, without repairing or consuming any tiles.
+    return firstSafe || { x, y };
   }
 
   _positionAtStation() {
@@ -1844,6 +2036,39 @@ class Engine {
     this.shake = 0;
   }
 
+  setCheckpoint(station) {
+    const at = station?.spawn || station;
+    if (!this._withinWorld(at)) return false;
+    this.checkpoint = { x: at.x, y: at.y };
+    return true;
+  }
+
+  _withinWorld(at) {
+    return Number.isFinite(at?.x) && Number.isFinite(at?.y) && at.x >= 0 && at.y >= 0
+      && at.x + this.player.w <= this.world.width && at.y + this.player.h <= this.world.height;
+  }
+
+  restorePosition(saved, stats = {}) {
+    // Terrain edits and gates are restored by the caller first. An invalid
+    // pose leaves the miner at the checkpoint, but does not heal away damage.
+    if (!saved || typeof saved !== "object") return false;
+    const p = this.player;
+    p.maxHp = Math.max(1, finite(stats.maxHp, p.maxHp));
+    if (Number.isFinite(saved.hp) && saved.hp > 0) p.hp = clamp(saved.hp, 1, p.maxHp);
+    if (!this._withinWorld(saved) || this._collides(p, saved.x, saved.y)) return false;
+    const sample = this._liquids({ x: saved.x, y: saved.y, w: p.w, h: p.h });
+    if (sample.lava || sample.fire || sample.steam >= 5) return false;
+    Object.assign(p, { x: saved.x, y: saved.y, vx: 0, vy: 0, drilling: false, dead: false,
+      coyote: 0, jumpBuffer: 0, swimTimer: 0, hurtFlash: 0, inWater: sample.water > 2, inLava: false });
+    p.grounded = this._grounded(p);
+    this.drillTarget = null;
+    this._oreCandidates = [];
+    this._resetOreContact();
+    this._setExtraction("idle", p.drillMode);
+    this._syncRooms(true);
+    return true;
+  }
+
   respawn(stats = {}) {
     const p = this.player;
     this._positionAtStation();
@@ -1859,8 +2084,9 @@ class Engine {
   }
 
   enterSite(stats = {}) {
-    // World.activateSite changes the respawn/shop anchor. Keep the player and
-    // the room histories alive across transport, but discard transient effects.
+    // Only an explicit station transfer moves the actor. Changing World
+    // location during a walk leaves both the pose and the checkpoint alone.
+    this.setCheckpoint(this.world.getStation?.() || this.world.spawn);
     const p = this.player;
     if (p.dead) return this.respawn(stats);
     const maxHp = Math.max(1, finite(stats.maxHp, p.maxHp));
@@ -1885,8 +2111,13 @@ class Engine {
   }
 
   _zone(x, y) {
-    return this.world.siteAt?.(x, y)?.id ?? this.world.getZoneAt?.(x, y)?.id ??
-      this.world.activeSiteId ?? undefined;
+    return this.world.getPhysicalSiteAt?.(x, y)?.id ?? this.world.siteAt?.(x, y)?.id ??
+      this.world.getZoneAt?.(x, y)?.id ?? this.world.activeSiteId ?? undefined;
+  }
+
+  _actorZone() {
+    const p = this.player, x = p.x + p.w / 2, y = p.y + p.h / 2;
+    return this.world.getPhysicalSiteAt?.(x, y)?.id ?? this.world.siteAt?.(x, y)?.id ?? null;
   }
 
   _syncRooms(force = false) {
@@ -1898,6 +2129,13 @@ class Engine {
     this._localRooms = this.world.getRoomsNear?.(x, y, 195) || this.world.rooms || [];
     this._populateRooms(this._localRooms);
     this.enemies = this._localRooms.flatMap((room) => this._roomEnemies.get(room.id) || []);
+  }
+
+  nearStation(station) {
+    const p = this.player, x = p.x + p.w / 2, y = p.y + p.h / 2;
+    return !p.dead && Number.isFinite(station?.x) && Number.isFinite(station?.y) &&
+      Math.abs(x - station.x) <= 25 && Math.abs(y - station.y) <= 12 &&
+      this._lineClear(x, y, station.x, station.y);
   }
 
   getNearbyStorySite(allowed) {
@@ -2137,7 +2375,7 @@ class Engine {
 
   _enemyEvent(type, enemy) {
     return { type, kind: enemy.kind, role: enemy.storyBoss ? "sentinel" : enemy.kind,
-      zone: enemy.zone, site: enemy.room, id: enemy.enemyId, enemyId: enemy.enemyId };
+      zone: enemy.zone, actorZone: this._actorZone(), site: enemy.room, id: enemy.enemyId, enemyId: enemy.enemyId };
   }
 
   _strike(enemy, amount, knock, stun, events) {
@@ -2256,7 +2494,8 @@ class Engine {
     this._oreTail = target;
     const id = resource.resource;
     const token = String(this.world.seed ?? "").slice(0, 64) + ":" + target.x + ":" + target.y;
-    events.push({ type: "resource", id, kind: id, count: 1, token, zone: this._zone(target.x, target.y) });
+    events.push({ type: "resource", id, kind: id, count: 1, token,
+      zone: this._zone(target.x, target.y), actorZone: this._actorZone() });
     this._burst(target.x + 0.5, target.y + 0.5, CHIP_COLORS.get(resource.material) || "#ebc093", 5, 46, 14);
     this.shake = Math.max(this.shake, 0.55);
     this._setExtraction(available === 1 ? "full" : "cutting", mode, target, rate, 1, true);
@@ -2514,7 +2753,7 @@ class Engine {
       if (!this.roomsSeen.has(room.id) && cx >= room.x && cx < room.x + room.w && cy >= room.y && cy < room.y + room.h) {
         this.roomsSeen.add(room.id);
         events.push({ type: "room", id: room.id, site: room.id,
-          zone: room.siteId || room.zone || this._zone(cx, cy), kind: room.biome });
+          zone: room.siteId || room.zone || this._zone(cx, cy), actorZone: this._actorZone(), kind: room.biome });
       }
     }
     const after = this._liquids(p);
@@ -3585,6 +3824,28 @@ for (const chapter of ST) {
 if (SCENES.has(EPILOGUE.id) || PANELS.size !== ST.length) validStory = false;
 SCENES.set(EPILOGUE.id, EPILOGUE);
 
+// Reserve only the small, real portions required by an authored matching
+// depot. Ordinary home copper remains ordinary ore and is never protected.
+const HOME_SITE = "lift-town";
+const SAMPLE_BY_ZONE = new Map();
+const SAMPLE_BY_GOAL = new Map();
+const SAMPLE_BY_DEPOT = new Map();
+for (const c of ST) {
+  const tasks = arr(c.objectives);
+  for (const [index, task] of tasks.entries()) {
+    if (alias(task.event) !== "resource" || !RESOURCE_IDS.has(task.item)) continue;
+    const depot = tasks.slice(index + 1).find(o => alias(o.event) === "deposit" && o.item === task.item);
+    if (!depot) continue;
+    const rule = {
+      task, depot, item: task.item, zone: c.id, count: Math.max(1, n(depot.amount ?? depot.units, target(task))),
+      sealed: c.id !== HOME_SITE,
+    };
+    SAMPLE_BY_ZONE.set(c.id + ":" + task.item, rule);
+    SAMPLE_BY_GOAL.set(task.id, rule);
+    SAMPLE_BY_DEPOT.set(depot.id, rule);
+  }
+}
+
 function proofKey(e) {
   const type = alias(e.type);
   if (type === "upgrade") return itemOf(e) ? JSON.stringify([type, itemOf(e), e.level]) : null;
@@ -3626,7 +3887,12 @@ class Campaign {
     const ledger = old ? {} : s.story || {};
     this.progress = Object.fromEntries([...OBJECTIVES].map(([id, o]) => [id, n(ledger.progress?.[id], 0, target(o))]));
     this.seen = selected(ledger.seen, SCENES);
-    this.visited = selected(ledger.visited, ZONES);
+    this.visited = selected(ledger.visited, ZONES); // story visit, not transit or exploration
+    this.travelVisited = selected([...(arr(ledger.travelVisited)), ...this.visited], ZONES);
+    this.liveZone = null; // Re-established by the running world, never a stale save.
+    this.samples = Object.fromEntries([...SAMPLE_BY_GOAL].map(([id, rule]) => [
+      id, n(ledger.samples?.[id], 0, rule.sealed ? rule.count : Math.min(rule.count, inventory[rule.item])),
+    ]));
     this.consumed = keySet(ledger.consumed, 8192);
     this.solvedPanels = selected(ledger.solvedPanels, PANEL_IDS);
     // Earlier payloads must not bypass a newly added panel just because its
@@ -3646,6 +3912,7 @@ class Campaign {
     }
     this.closed = new Set();
     this._settle(false);
+    for (const [id, rule] of SAMPLE_BY_GOAL) if (this._done(rule.depot)) this.samples[id] = 0;
     // A non-legacy ownership flag must have the matching completed ledger.
     // An old company's owner instead keeps the original career and archive.
     if (this.state.ended && !this.legacyOwner && !this._ready()) {
@@ -3683,6 +3950,16 @@ class Campaign {
   _ready() {
     return validStory && this.closed.size === ST.length && this._escrow() >= COMPANY_PRICE &&
       ST.every((c) => this._workDone(c) && this._memoriesDone(c));
+  }
+  _sampleList() {
+    const counts = new Map();
+    for (const [id, rule] of SAMPLE_BY_GOAL) {
+      const quantity = this.samples[id] || 0;
+      if (rule.sealed && quantity && !this._done(rule.depot)) {
+        counts.set(rule.item, (counts.get(rule.item) || 0) + quantity);
+      }
+    }
+    return RESOURCES.filter(r => counts.has(r.id)).map(r => ({ id:r.id, label:r.label, count:counts.get(r.id) }));
   }
   _cargo() {
     const active = new Map();
@@ -3729,11 +4006,15 @@ class Campaign {
     if (o.deliver && !this._cargo().some((entry) => entry.id === o.deliver)) return no("Сначала забери именной груз.");
     if (type === "deposit" && RESOURCE_IDS.has(o.item)) {
       const units = Math.max(1, n(o.amount ?? o.units, 1));
-      if (this.state.inventory[o.item] < units) {
+      const rule = SAMPLE_BY_DEPOT.get(o.id);
+      const reserve = rule?.sealed ? Math.min(units, this.samples[rule.task.id] || 0) : 0;
+      const fromBag = units - reserve;
+      if (this.state.inventory[o.item] < fromBag) {
         const label = RESOURCES.find((r) => r.id === o.item).label;
         return no("Для сдачи нужно «" + label + "»: " + fmt(units) + " ед.");
       }
-      this.state.inventory[o.item] -= units;
+      this.state.inventory[o.item] -= fromBag;
+      if (rule) this.samples[rule.task.id] = 0;
     }
     const prev = this.progress[o.id] || 0;
     const delta = ["resource", "sale", "depth"].includes(type) ? n(e.count ?? e.depth, 1) : 1;
@@ -3745,7 +4026,8 @@ class Campaign {
     return yes(current >= target(o) ? "Выполнено: " + o.label : null);
   }
   _settle(pay = true) {
-    // Evidence can be found early, but each physical identity can finish only one task.
+    // Earlier evidence does not advance a future task. Apply it when the
+    // corresponding task is actually active and the player is in its district.
     let changed = false;
     for (let i = 0; i < ST.length + OBJECTIVES.size + 2; i++) {
       const c = this._chapter();
@@ -3755,10 +4037,20 @@ class Campaign {
         let update;
         if (alias(o.event) === "upgrade" && UPGRADE_BY_ID.has(o.item) && this.state.upgrades[o.item] >= target(o)) {
           update = this._apply(c, o, { type: "upgrade", item: o.item, level: this.state.upgrades[o.item] });
-        } else if (EVIDENCE.has(alias(o.event)) && o.strict !== true) {
-          for (const proof of this.proofs.values()) {
-            update = this._apply(c, o, proof);
-            if (update?.ok) break;
+        } else if (zoneOf(c, o) === this.liveZone) {
+          if (EVIDENCE.has(alias(o.event)) && o.strict !== true) {
+            for (const proof of this.proofs.values()) {
+              update = this._apply(c, o, proof);
+              if (update?.ok) break;
+            }
+          } else if (alias(o.event) === "resource") {
+            const rule = SAMPLE_BY_GOAL.get(o.id);
+            const held = rule ? Math.min(this.samples[o.id] || 0, rule.sealed ? rule.count : this.state.inventory[rule.item]) : 0;
+            const next = Math.min(target(o), held);
+            if (next > (this.progress[o.id] || 0)) {
+              this.progress[o.id] = next;
+              update = yes();
+            }
           }
         }
         if (!update?.ok) break;
@@ -3802,7 +4094,8 @@ class Campaign {
     }
     return [...open];
   }
-  canTravel(id) { return this.unlockedSites().includes(id); }
+  canTravel(id) { return ZONES.has(id); }
+  canQuest(id) { return ZONES.has(id) && id === this._chapter()?.id; }
   _archive() {
     const entries = FLASHBACKS.filter((s) => this.legacyOpen.has(s.id)).map((s) => ({
       ...(s.id === "archive" && this.legacyOwner ? LEGACY_EPILOGUE : s),
@@ -3831,6 +4124,7 @@ class Campaign {
     } : null;
     const needsFinale = ended && !this.legacyOwner && endlessLevel === 0;
     const unlockedSites = this.unlockedSites(), cargo = this._cargo(), openGates = this._gates();
+    const travelSites = [...ZONES], visitedSites = [...this.travelVisited], sealedSamples = this._sampleList();
     const canStartEndless = ended && endlessLevel === 0 && bagUsed === 0 && !flashback;
     const canNextMine = ended && endlessLevel > 0 && bagUsed === 0 && !flashback;
     const canBuyCompany = !ended && completed && bagUsed === 0 && !flashback;
@@ -3844,7 +4138,8 @@ class Campaign {
         ? "Следующий бесконечный штрек опаснее." : needsFinale ? "Архив открыт."
         : this.legacyOwner && completed ? "Архивное расследование завершено. Ранее выкупленный пакет остаётся у тебя." : buyBlockedReason);
     const sites = task ? idsOf(task).filter((site) => !this.consumed.has(proofKey({ type: task.event, zone: zoneOf(active, task), site }))) : [];
-    const storyInteraction = task && !flashback && SITE.has(alias(task.event)) && sites.length ? {
+    const storyInteraction = task && !flashback && this.liveZone === zoneOf(active, task) &&
+      SITE.has(alias(task.event)) && sites.length ? {
       event: task.event, zone: zoneOf(active, task), site: sites[0], sites, label: task.label,
       objectiveId: task.id, panelId: PANELS.get(task.id)?.id || null,
       hint: task.hint, kind: task.kind, item: task.item, gate: gateOf(task), sensor: sensorOf(task),
@@ -3852,7 +4147,7 @@ class Campaign {
     const objectives = (active?.objectives || []).map((o) => {
       const current = this.progress[o.id] || 0, done = this._done(o);
       return { id: o.id, label: o.label, hint: o.hint, zone: zoneOf(active, o), site: o.site, sites: idsOf(o),
-        event: o.event, kind: o.kind, current, progress: current, target: target(o), done, completed: done,
+        event: o.event, kind: o.kind, item: o.item, current, progress: current, target: target(o), done, completed: done,
         active: o.id === task?.id, optional: !required(o) };
     });
     const activeObjective = objectives.find((o) => o.active) || null;
@@ -3860,7 +4155,7 @@ class Campaign {
       chapter, chapterId: active?.id || null, summary: active?.summary || "", objectives, activeObjective,
       chapterIndex: Math.min(this.closed.size + 1, ST.length), chaptersDone: this.closed.size, totalChapters: ST.length,
       completed, archive: this._archive(), buyBlockedReason, cargo, nextScene: flashback,
-      restoreArchive: this.legacyOwner, unlockedSites, mandatoryTotal: [...OBJECTIVES.values()].filter(required).length,
+      restoreArchive: this.legacyOwner, unlockedSites, questSites: unlockedSites, mandatoryTotal: [...OBJECTIVES.values()].filter(required).length,
       panelsDone: this.solvedPanels.size, panelsTotal: PANELS.size,
     };
     return {
@@ -3880,13 +4175,18 @@ class Campaign {
       companyNote: buyBlockedReason || "К оплате из проектного фонда: " + fmt(COMPANY_PRICE) + ".",
       goalDescription: "Фонд начисляется за проекты после прочтения воспоминаний. Продажа руды пополняет кошелёк.",
       mineDescription: "Новая бесконечная шахта: сохраняются монеты, снаряжение и расследование.",
-      storyLog, activeObjective, unlockedSites, interactionIds: storyInteraction?.sites || [], storyInteraction, storyCargo: cargo, openGates,
+      storyLog, activeObjective, unlockedSites, questSites: unlockedSites, travelSites, visitedSites,
+      interactionIds: storyInteraction?.sites || [], storyInteraction, storyCargo: cargo, openGates, sealedSamples,
     };
   }
 
   handle(raw) {
     if (!raw || typeof raw !== "object") return null;
     const type = alias(raw.type), state = this.state;
+    if (type === "leave") {
+      if (raw.zone == null || raw.zone === this.liveZone) this.liveZone = null;
+      return null;
+    }
     let e = raw, result = null, saved = false;
     if (Number.isFinite(raw.depth)) state.deepest = Math.max(state.deepest, n(raw.depth));
     if (type === "resource") {
@@ -3898,10 +4198,17 @@ class Campaign {
         this.lootKeys.add(key);
         if (this.lootKeys.size > 4096) this.lootKeys.delete(this.lootKeys.values().next().value);
       }
-      state.inventory[id] += accepted;
+      const rule = SAMPLE_BY_ZONE.get(raw.zone + ":" + id);
+      const before = rule ? this.samples[rule.task.id] || 0 : 0;
+      const setAside = key && rule && !this._done(rule.depot) ? Math.min(accepted, Math.max(0, rule.count - before)) : 0;
+      if (setAside) this.samples[rule.task.id] = before + setAside;
+      const sealed = rule?.sealed ? setAside : 0;
+      state.inventory[id] += accepted - sealed;
       state.collected[id] = add(state.collected[id], accepted);
       e = { ...raw, count: accepted };
-      result = { ...yes(accepted === space ? "Рюкзак полон. Пора на станцию." : null), accepted };
+      result = { ...yes(sealed && !before ? "Образец опечатан отдельно. Такие пробы не продаются." :
+        sumCargo(state.inventory) === BAG[state.upgrades.bag] ? "Рюкзак полон. Пора на станцию." : null),
+        accepted, sealed };
     } else if (type === "death") {
       const used = sumCargo(state.inventory), loss = equipment("recall", state.upgrades.recall).loss;
       const lost = used >= 2 ? Math.max(1, Math.floor(used * loss)) : 0;
@@ -3910,28 +4217,37 @@ class Campaign {
         const units = Math.min(remaining, state.inventory[id]);
         state.inventory[id] -= units;
         remaining -= units;
+        const ordinary = SAMPLE_BY_ZONE.get(HOME_SITE + ":" + id);
+        if (ordinary && units) this.samples[ordinary.task.id] = Math.max(0, (this.samples[ordinary.task.id] || 0) - units);
       }
       return yes((lost ? "Ты снова на станции. Потеряно " + lost + " из " + used + " ед. руды, деньги целы."
-        : "Ты снова на станции. Груз и деньги целы.") + (this._cargo().length ? " Именной груз и улики сохранены." : ""));
-    } else if (type === "visit" && !this.canTravel(raw.zone)) return no("Станция откроется после предыдущего проекта.");
+        : "Ты снова на станции. Груз и деньги целы.") + (this._cargo().length || this._sampleList().length
+          ? " Именной груз и пробы сохранены." : ""));
+    } else if (type === "visit" && !this.canTravel(raw.zone)) return no("На карте нет такой станции.");
 
-    const access = !IN_WORLD.has(type) || raw.zone == null || this.canTravel(raw.zone);
-    if (access && EVIDENCE.has(type)) {
+    const c = this._chapter(), o = this._task(c);
+    const physical = EVIDENCE.has(type) || type === "resource" || type === "return";
+    if (physical && (raw.actorZone !== undefined || raw.zone != null)) {
+      const here = raw.actorZone !== undefined ? raw.actorZone : raw.zone;
+      this.liveZone = ZONES.has(here) ? here : null;
+      if (this.liveZone && !this.travelVisited.has(this.liveZone)) {
+        this.travelVisited.add(this.liveZone);
+        saved = true;
+      }
+      if (this.liveZone && c?.id === this.liveZone && !this.visited.has(this.liveZone)) {
+        this.visited.add(this.liveZone);
+        saved = true;
+      }
+    }
+    if (EVIDENCE.has(type)) {
       const proof = plainProof(raw), key = proofKey(proof), known = ZONES.has(proof.zone);
       const fresh = !key || !known || !this.proofs.has(key);
       if (fresh && key && known && this.proofs.size < 1024) { this.proofs.set(key, proof); saved = true; }
-      if (type === "visit" && known && !this.visited.has(proof.zone)) { this.visited.add(proof.zone); saved = true; }
       if (fresh && type === "room") state.roomsVisited = add(state.roomsVisited, 1);
       if (fresh && type === "enemy_defeated") state.enemiesDefeated = add(state.enemiesDefeated, 1);
     }
-    const c = this._chapter(), o = this._task(c);
-    let updated = access && c && o && !this._pending(c) ? this._apply(c, o, e) : null;
-    // Starter samples can naturally be mined on the way to the first named room.
-    // Put that physical ore toward its exact upcoming sample objective once.
-    if (!updated && access && type === "resource" && c && !this._pending(c)) {
-      const upcoming = c.objectives.find((candidate) => candidate !== o && !this._done(candidate) && this._matches(c, candidate, e));
-      if (upcoming) updated = this._apply(c, upcoming, e);
-    }
+    const onSite = !IN_WORLD.has(type) || raw.zone === this.liveZone;
+    const updated = onSite && c && o && !this._pending(c) ? this._apply(c, o, e) : null;
     if (updated?.ok === false) return updated;
     saved = this._settle() || saved;
     if (result) {
@@ -3947,14 +4263,18 @@ class Campaign {
     const s = this.state;
     switch (type) {
       case "travel":
-        if (!this.canTravel(id)) return no("Станция откроется после предыдущего проекта.");
+        if (!this.canTravel(id)) return no("На карте нет такой станции.");
         return this.currentFlashback() ? no("Сначала прочитай открытое воспоминание.") : { ok: true, siteId: id };
       case "sell-all": {
         const assay = assayValue(s.inventory, s.endlessLevel, s.lastAssayLevel);
-        if (!assay.base) return no("Рюкзак пуст.");
+        if (!assay.base) return no(this._sampleList().length ? "Обычной руды нет. Запечатанные пробы не продаются." : "Рюкзак пуст.");
         const price = assay.base + assay.bonus;
         if (assay.bonus) s.lastAssayLevel = s.endlessLevel;
-        for (const { id } of RESOURCES) s.inventory[id] = 0;
+        for (const { id } of RESOURCES) {
+          s.inventory[id] = 0;
+          const ordinary = SAMPLE_BY_ZONE.get(HOME_SITE + ":" + id);
+          if (ordinary) this.samples[ordinary.task.id] = 0;
+        }
         s.coins = add(s.coins, price);
         s.totalEarned = add(s.totalEarned, price);
         this.handle({ type: "sale", zone: context?.zone, count: price });
@@ -3984,7 +4304,7 @@ class Campaign {
         this.seen.add(scene.id);
         const previous = this.closed.size;
         this._settle();
-        return yes(this.closed.size > previous ? "Проект закрыт. Открой следующую станцию в атласе." : null);
+        return yes(this.closed.size > previous ? "Проект закрыт. Проверь следующую задачу в журнале." : null);
       }
       case "start-endless":
       case "next-mine":
@@ -4008,6 +4328,7 @@ class Campaign {
       legacyOwner: this.legacyOwner, legacyOpen: [...this.legacyOpen], legacySeen: [...this.legacySeen],
       story: {
         progress: { ...this.progress }, seen: [...this.seen], visited: [...this.visited],
+        travelVisited: [...this.travelVisited], samples: { ...this.samples },
         consumed: [...this.consumed], proofs: [...this.proofs.values()], lootKeys: [...this.lootKeys],
         solvedPanels: [...this.solvedPanels],
       },
@@ -5011,7 +5332,9 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
     'atlas-size', 'atlas-count', 'atlas-zones', 'atlas-pins', 'atlas-edge', 'atlas-list',
     'site-state', 'site-title', 'site-position', 'site-detail', 'travel-button', 'company-progress',
     'journal-count', 'journal-chapter', 'journal-summary', 'journal-progress', 'journal-objectives',
-    'journal-archive-count', 'journal-archive', 'extract-status', 'extract-mode', 'extract-label', 'extract-meter'
+    'journal-archive-count', 'journal-archive', 'extract-status', 'extract-mode', 'extract-label', 'extract-meter',
+    'story-arrows-toggle', 'story-arrows-value', 'story-nav', 'story-nav-status', 'story-nav-detail',
+    'story-nav-arrow', 'story-nav-label', 'sealed-samples-note'
   ].map((id) => [id, byId(id)]));
   const shell = els['game-shell'];
   const canvas = els.scene;
@@ -5645,14 +5968,17 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
     const sectors = Array.isArray(atlas.sectors) ? atlas.sectors : [];
     const width = Math.max(1, number(atlas.width, 65536));
     const height = Math.max(1, number(atlas.height, 16384));
-    const active = state.currentSiteId || atlas.activeSiteId || c.currentSiteId || sites[0]?.id;
-    const found = c.unlockedSites ?? state.unlockedSites;
-    const unlocked = new Set(Array.isArray(found) || found instanceof Set ? found :
-      sites.filter(s => s.unlocked !== false).map(s => s.id));
-    if (active) unlocked.add(active);
-    const status = id => id === active ? 'here' : unlocked.has(id) ? 'open' : 'locked';
-    if (!sites.some(s => s.id === selectedSite)) selectedSite = active || '';
-    const key = JSON.stringify([width, height, active, [...unlocked], sectors.map(z => [z.id,z.x,z.y,z.w,z.h]),
+    const ids = new Set(sites.map(site => site.id));
+    const here = Object.hasOwn(state,'physicalSiteId') ? state.physicalSiteId :
+      state.currentSiteId || atlas.activeSiteId || c.currentSiteId;
+    const checkpoint = ids.has(state.checkpointSiteId) ? state.checkpointSiteId : '';
+    const active = ids.has(here) ? here : '';
+    const found = state.visitedSiteIds ?? c.visitedSites;
+    const visited = new Set((Array.isArray(found) ? found : found instanceof Set ? [...found] : []).filter(id => ids.has(id)));
+    if (active) visited.add(active);
+    const status = id => id === active ? 'here' : visited.has(id) ? 'visited' : 'available';
+    if (!ids.has(selectedSite)) selectedSite = active || checkpoint || sites[0]?.id || '';
+    const key = JSON.stringify([width, height, active, checkpoint, [...visited].sort(), sectors.map(z => [z.id,z.x,z.y,z.w,z.h]),
       sites.map(s => [s.id,s.name,s.biome,atlasPos(s,'x'),atlasPos(s,'y')])]);
     if (key !== atlasKey) {
       atlasKey = key;
@@ -5671,13 +5997,14 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
       }
       for (const [i,site] of sites.entries()) {
         const st = status(site.id), name = atlasLabel(site);
-        const label = st === 'here' ? 'Здесь' : st === 'open' ? 'Открыто' : 'Закрыто';
+        const label = st === 'here' ? 'Здесь' : st === 'visited' ? 'Посещён' : 'Не посещён';
         const row = textElement(textElement(list,'li'),'button','','atlas-row');
         const pin = textElement(pins,'button','','atlas-pin');
         for (const item of [row,pin]) {
           item.type = 'button';
           item.dataset.atlasSite = site.id;
           item.dataset.state = st;
+          if (site.id === checkpoint) item.dataset.checkpoint = 'true';
           atlasButtons.push(item);
         }
         row.style.setProperty('--atlas-color', PLANET_COLOR[site.biome] || '#a38cab');
@@ -5696,23 +6023,24 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
       if (oldSite) queueFocus(atlasButtons.find(item => item.dataset.atlasSite === oldSite && item.tabIndex !== -1) || dialog);
       setText(els['atlas-size'], integer(width) + ' × ' + integer(height));
       setText(els['atlas-edge'], integer(width) + ' м →');
-      setText(els['atlas-count'], sites.filter(site=>unlocked.has(site.id)).length + ' / ' + sites.length + ' открыто');
+      setText(els['atlas-count'], visited.size + ' / ' + sites.length + ' посещено');
     }
     for (const item of atlasButtons) setAttr(item,'aria-pressed',item.dataset.atlasSite === selectedSite);
     const site = sites.find(item => item.id === selectedSite), button = els['travel-button'];
     const st = site ? status(site.id) : 'empty';
-    const waiting = state.canTravel === false;
-    const labels = {here:'ТЕКУЩИЙ РАЙОН',open:'ПЕРЕХОД ОТКРЫТ',locked:'ПЕРЕХОД ЗАКРЫТ',empty:'НЕТ КООРДИНАТ'};
-    setText(els['site-state'],labels[st]);
+    const waiting = state.canTravel !== true;
+    const labels = {here:'ТЕКУЩИЙ РАЙОН',visited:'ПОСЕЩЁН',available:'ЕЩЁ НЕ ПОСЕЩЁН',empty:'НЕТ КООРДИНАТ'};
+    const isCheckpoint = Boolean(site && site.id === checkpoint);
+    setText(els['site-state'], labels[st] + (isCheckpoint ? ' · МАЯК' : ''));
     setText(els['site-title'],site ? atlasLabel(site) : '');
     setText(els['site-position'],site ? 'X ' + integer(atlasPos(site,'x')) + ' м · Y ' + integer(atlasPos(site,'y')) + ' м' : '');
-    setText(els['site-detail'],!site ? 'Карта загрузится вместе с миром.' : st === 'locked' ?
-      site.lockedReason || c.siteLockReasons?.[site.id] || 'Район откроется по ходу расследования.' :
-      st === 'open' && waiting ? state.travelReason || (state.paused && state.nearShop ?
+    setText(els['site-detail'],!site ? 'Карта загрузится вместе с миром.' :
+      st !== 'here' && waiting ? state.travelReason || (state.paused && state.nearShop ?
         'Сними паузу, чтобы пересесть на этой станции.' : 'Для перехода подойди к действующему подъёмнику.') :
+      isCheckpoint ? 'Маяк возвращает к этому подъёмнику.' :
       site.description || PLANET_CAPTION[site.biome] || '');
-    setText(button, st === 'here' ? 'Ты здесь' : st === 'locked' ? 'Район закрыт' : waiting ? 'Нужен подъёмник' : 'Перейти →');
-    disabled(button,st !== 'open' || waiting);
+    setText(button, st === 'here' ? 'Ты здесь' : waiting ? 'Нужен подъёмник' : 'Перейти →');
+    disabled(button,!site || st === 'here' || waiting);
     if (site) button.dataset.id = site.id;
     else button.removeAttribute('data-id');
   }
@@ -5800,11 +6128,13 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
     const legacyStarter = Boolean(own && !endless && c.storyLog?.restoreArchive);
     const legacyReady = legacyStarter && c.canStartEndless === true && bag === 0;
     const assay=c.endlessAssay;
-    const key = JSON.stringify([bag, cap, coins, goal, funds, reason, own, endless, canBuyCompany, canNextMine, legacyStarter, legacyReady, c.mineNumber, c.mineDescription, inventory, upgrades, assay]);
+    const sealed = Array.isArray(c.sealedSamples) && c.sealedSamples.some(sample => natural(sample?.count) > 0);
+    const key = JSON.stringify([bag, cap, coins, goal, funds, reason, own, endless, canBuyCompany, canNextMine, legacyStarter, legacyReady, c.mineNumber, c.mineDescription, inventory, upgrades, assay, sealed]);
     if (marketKey === key) return;
     marketKey = key;
     setText(els['market-bag'], integer(bag) + ' / ' + integer(cap));
     setText(els['market-coins'], integer(coins) + ' ¤');
+    hide(els['sealed-samples-note'], !sealed);
     hide(els['market-assay'],!assay || !endless);
     if(assay) {
       const bonus=natural(assay.estimatedBonus);
@@ -5896,8 +6226,10 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
       setText(els['hud-goal-label'], endless ? 'Спуск' : Number.isFinite(c.escrow) ? 'Взнос' : 'Выкуп');
       setText(els['hud-goal'], endless ? '№ ' + integer(endless) : (c.ended ? 'Готово' : integer(funds) + ' / ' + integer(goal)));
       markProgress(els['goal-meter'], c.ended ? 1 : (goal > 0 ? funds / goal : 0));
-      const here = current.currentSite || current.atlas?.sites?.find(item => item.id === current.currentSiteId);
-      setText(els['shaft-label'], here ? atlasLabel(here).toUpperCase() :
+      const hasPhysicalSite = Object.hasOwn(current,'physicalSiteId');
+      const actualId = hasPhysicalSite ? current.physicalSiteId : current.currentSiteId;
+      const here = current.atlas?.sites?.find(item => item.id === actualId) || (!hasPhysicalSite ? current.currentSite : null);
+      setText(els['shaft-label'], here ? atlasLabel(here).toUpperCase() : hasPhysicalSite && !actualId ? 'МЕЖДУ РАЙОНАМИ' :
         'ШТРЕК ' + String(Math.max(1, natural(c.mineNumber || endless || 1))).padStart(2, '0'));
       setText(els['recall-label'], recall > .1 ? 'маяк · ' + Math.ceil(recall) + ' с' : 'маяк');
       const recallButton=buttonsByControl.get('recall');
@@ -5952,6 +6284,12 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
       disabled(dialog.querySelector('[data-action="start-endless"]'), c.canStartEndless === false);
     }
     setMode(view);
+    setAttr(els['story-arrows-toggle'], 'aria-checked', current.storyArrows === true);
+    setText(els['story-arrows-value'], current.storyArrows === true ? 'Вкл.' : 'Выкл.');
+    if (!game || view || current.storyArrows !== true || !gameLive()) {
+      hide(els['story-nav'],true);
+      hide(els['story-nav-arrow'],true);
+    }
     if (view === 'flashback') setText(els['dialog-title'], c.flashback.title || SCENE_LABELS.flashback[1]);
     const ex = current.extraction;
     const activeCut = Boolean(game && !view && ex && ex.state !== 'idle' && (ex.active ?? current.player?.drilling));
@@ -5981,7 +6319,122 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
     }
   }
 
+  function setNavPosition(node, name, value) {
+    if (node.style.getPropertyValue(name) !== value) node.style.setProperty(name, value);
+  }
+
+  function updateStoryNavigation(ctx, state, camera) {
+    const layer = els['story-nav'], arrow = els['story-nav-arrow'], status = els['story-nav-status'];
+    const detail = els['story-nav-detail'];
+    const enabled = state?.storyArrows === true && state.screen === 'game' && !viewFor(state) && gameLive();
+    if (!enabled) {
+      hide(layer,true);
+      hide(arrow,true);
+      return;
+    }
+    hide(layer,false);
+    const route = Object.hasOwn(state,'nav') ? state.nav : state.storyNav;
+    const p = route?.point || route;
+    const mode = route?.mode || (route?.kind === 'travel' ? 'travel' : route?.kind === 'quest' ? 'on-site' : 'unknown');
+    const worldW = number(state.atlas?.width, 65536), worldH = number(state.atlas?.height, 16384);
+    const known = (mode === 'travel' || mode === 'on-site') && Number.isFinite(p?.x) && Number.isFinite(p?.y) &&
+      p.x >= 0 && p.y >= 0 && p.x < worldW && p.y < worldH &&
+      Number.isFinite(camera?.x) && Number.isFinite(camera?.y) &&
+      Number.isFinite(state.player?.x) && Number.isFinite(state.player?.y);
+    if (!known) {
+      setAttr(status,'data-state','unknown');
+      setText(detail,'Нет точной цели');
+      setAttr(arrow,'data-mode','unknown');
+      hide(arrow,true);
+      return;
+    }
+
+    const w = Math.max(1,ctx.canvas.width), h = Math.max(1,ctx.canvas.height);
+    const sx = state.player.x + number(state.player.w,8)*.5;
+    const sy = state.player.y + number(state.player.h,12)*.5;
+    const dx = p.x - sx, dy = p.y - sy;
+    const x = (p.x-camera.x)/w, y = (p.y-camera.y)/h;
+    const playerX = (sx-camera.x)/w, playerY = (sy-camera.y)/h;
+    const textSource = mode === 'travel' ? 'К подъёмнику' : p.label || route.label || 'К текущей цели';
+    const fullLabel = typeof textSource === 'string' ? textSource.trim().slice(0,80) || 'К текущей цели' : 'К текущей цели';
+    const short = mode === 'travel' ? 'К подъёмнику' : p.shortLabel ?? route.shortLabel;
+    const label = typeof short === 'string' ? short.trim().slice(0,42) || fullLabel : fullLabel;
+    const objective = state.campaign?.activeObjective || state.campaign?.storyLog?.activeObjective;
+    const nextId = mode === 'travel' && route.destinationZone === objective?.zone ? route.destinationZone : null;
+    const nextSite = nextId && Array.isArray(state.atlas?.sites) ? state.atlas.sites.find(site => site.id === nextId) : null;
+    const nextLabel = nextSite && atlasLabel(nextSite);
+    const nearby = Math.hypot(dx,dy) < 14;
+    // Keep the pre-existing local interaction diamond. Avoid a second symbol on that exact fixture.
+    const wanted = state.campaign?.interactionIds;
+    const here = frameWorld?.activeSite?.storySites;
+    const duplicates = mode === 'on-site' && x > .02 && x < .98 && y > .02 && y < .98 &&
+      Array.isArray(wanted) && Array.isArray(here) && here.some((q) => wanted.includes(q.id) &&
+        Math.abs(q.x-p.x) <= 4 && Math.abs(q.y-p.y) <= 4);
+
+    setAttr(status,'data-state',mode);
+    setAttr(arrow,'data-mode',mode);
+    setText(detail, nextLabel ? (nearby ? 'В атласе: ' : 'Дальше: ') + nextLabel :
+      nearby ? 'Цель рядом: ' + label : duplicates ? 'На экране: ' + label : '');
+    if (nearby || duplicates) {
+      hide(arrow,true);
+      return;
+    }
+
+    // A guide may enter the terrain view, but not the edges occupied by touch tools or desktop chrome.
+    const vw = window.visualViewport?.width || window.innerWidth;
+    const vh = window.visualViewport?.height || window.innerHeight;
+    const horizontal = vw > vh;
+    const chipHalf = Math.min(touch ? 146 : 185, vw * (touch ? .43 : .46)) / 2;
+    const safeEdge = touch ? horizontal ? 42 : 12 : 8;
+    const baseline = touch ? horizontal ? .15 : .24 : vw < 620 ? .22 : .12;
+    const margin = CLAMP(Math.max(baseline, (chipHalf + safeEdge) / vw), .08, .42);
+    const top = touch ? horizontal ? .28 : .27 : vw < 1240 || vh < 480 ? .24 : .19;
+    let bottom = touch ? horizontal ? .59 : .64 : vw < 1240 ? .57 : .75;
+    if (touch && horizontal && state.extraction?.active) bottom = Math.min(bottom,.51);
+    if (!touch && vw <= 620 && vh <= 480) bottom = Math.min(bottom,(vh-152)/vh);
+    if (bottom - top < .08) {
+      setText(detail,label);
+      hide(arrow,true);
+      return;
+    }
+    const ox = CLAMP(playerX,margin,1-margin);
+    const oy = CLAMP(playerY,top,bottom);
+    const inside = x > margin && x < 1-margin && y > top && y < bottom;
+    let ax, ay;
+    if (inside) {
+      // Place the label beside the on-screen object, not on the object itself.
+      const factor = 9 / Math.max(1,Math.hypot(dx,dy));
+      ax = CLAMP(x-dx/w*factor,margin,1-margin);
+      ay = CLAMP(y-dy/h*factor,top,bottom);
+    } else {
+      const vx = dx/w, vy = dy/h;
+      const tx = vx > 0 ? (1-margin-ox)/vx : vx < 0 ? (margin-ox)/vx : Infinity;
+      const ty = vy > 0 ? (bottom-oy)/vy : vy < 0 ? (top-oy)/vy : Infinity;
+      const t = Math.max(0,Math.min(tx,ty,1));
+      ax = CLAMP(ox+vx*t,margin,1-margin);
+      ay = CLAMP(oy+vy*t,top,bottom);
+    }
+
+    // Avoid the miner if the safe edge coincides with the player's position.
+    if (Math.hypot((ax-playerX)*w,(ay-playerY)*h) < 22) {
+      const before = ay;
+      ay = CLAMP(ay-(dy >= 0 ? 1 : -1)*24/h,top,bottom);
+      if (Math.abs(before-ay)*h < 9) {
+        ax = CLAMP(ax+(dx >= 0 ? -1 : 1)*26/w,margin,1-margin);
+      }
+    }
+    const angle = Math.round(Math.atan2(dy,dx)*180/Math.PI);
+    setNavPosition(arrow,'--nav-x',(ax*100).toFixed(1)+'%');
+    setNavPosition(arrow,'--nav-y',(ay*100).toFixed(1)+'%');
+    setNavPosition(arrow,'--nav-angle',angle+'deg');
+    setAttr(arrow,'data-presentation',inside ? 'marker' : 'edge');
+    setText(els['story-nav-label'],label);
+    setAttr(arrow,'title',fullLabel);
+    hide(arrow,false);
+  }
+
   const drawOverlay = (ctx, state, camera) => {
+    updateStoryNavigation(ctx,state,camera);
     if (!gameLive()) return;
     const wanted = state?.campaign?.interactionIds;
     const points = frameWorld?.activeSite?.storySites;
@@ -6400,7 +6853,28 @@ const SAVE_VERSION = 2;
 const HOME_SITE = 'lift-town';
 
 const plain = value => !!value && typeof value === 'object' && !Array.isArray(value);
-const cleanSite = value => typeof value === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(value) ? value : null;
+const NAVIGATION_SITES = new Set([
+  HOME_SITE, 'ash-steppe', 'glass-cistern', 'echo-quarry', 'root-fault', 'iron-ridge',
+  'frost-depot', 'brine-docks', 'shaft-six', 'archive-ring', 'council-spire'
+]);
+const cleanSite = value => typeof value === 'string' && NAVIGATION_SITES.has(value) ? value : null;
+const PLANET_WIDTH = 65536;
+const PLANET_HEIGHT = 16384;
+
+function cleanNavigation(value) {
+  if (!plain(value)) return null;
+  const checkpointId = cleanSite(value.checkpointId);
+  const visitedSiteIds = [...new Set(Array.isArray(value.visitedSiteIds) ?
+    value.visitedSiteIds.slice(0, 64).map(cleanSite).filter(Boolean) : [])];
+  const at = value.position;
+  const healthy = plain(at) && Number.isFinite(at.hp) && at.hp > 0 && at.hp <= 1000;
+  const inside = healthy && Number.isFinite(at.x) && Number.isFinite(at.y) &&
+    at.x >= 0 && at.x <= PLANET_WIDTH - 1 && at.y >= 0 && at.y <= PLANET_HEIGHT - 1;
+  // A corrupted position sends the avatar to the checkpoint, not to a free heal.
+  const position = healthy ? { x: inside ? at.x : null, y: inside ? at.y : null, hp: at.hp } : null;
+  return checkpointId || visitedSiteIds.length || position ?
+    { checkpointId, visitedSiteIds, position } : null;
+}
 
 function decodeSave(raw) {
   if (typeof raw !== 'string' || !raw.length || raw.length > 9_000_000) return null;
@@ -6413,17 +6887,22 @@ function decodeSave(raw) {
       version: data.version, campaign: data.campaign, seed: data.seed >>> 0,
       shaft: Number.isSafeInteger(data.shaft) && data.shaft >= 0 ? data.shaft : 0,
       muted: data.muted === true, activeSite: cleanSite(data.activeSite) ?? HOME_SITE,
+      storyArrows: data.storyArrows === true,
+      navigation: cleanNavigation(data.navigation),
       mined: Array.isArray(edits) || (plain(edits) && edits.v === 2) ? edits : null,
     };
   } catch { return null; }
 }
 
-function encodeSave({ campaign, seed, shaft, muted, activeSite, mined }) {
+function encodeSave({ campaign, seed, shaft, muted, activeSite, mined, storyArrows, navigation }) {
   const edits = Array.isArray(mined) ? mined.length > 0
     : plain(mined) && mined.v === 2 && (mined.home?.length || mined.cells?.length);
+  const nav = cleanNavigation(navigation);
   return JSON.stringify({
     version: SAVE_VERSION, campaign, seed: seed >>> 0, shaft, muted: muted === true,
     activeSite: cleanSite(activeSite) ?? HOME_SITE,
+    ...(storyArrows === true ? { storyArrows: true } : {}),
+    ...(nav ? { navigation: nav } : {}),
     ...(edits ? { mined } : {}),
   });
 }
@@ -6592,6 +7071,193 @@ class InputBuffer {
 
 return { InputBuffer };
 })();
+modules["navigation"] = (() => {
+const { MAT, HARDNESS } = modules["world-legacy"];
+
+const LOCAL_SITES = new Set([
+  'interaction','survey','recovery','talk','deposit','power','collect','repair','install','escort','deliver',
+]);
+const COMBAT = new Set(['combat','kill','enemy_defeated','pulse_hit']);
+const SHORT_SITE = Object.freeze({
+  interaction:'К точке', survey:'К отметке', recovery:'К улике', talk:'К собеседнику',
+  deposit:'К сдаче', power:'К механизму', repair:'К механизму', install:'К механизму',
+  collect:'К находке', escort:'К встрече', deliver:'К сдаче',
+});
+const ORE = Object.freeze({copper:MAT.COPPER,silver:MAT.SILVER,ember:MAT.EMBER,relic:MAT.RELIC});
+const ORE_LABELS = Object.freeze({copper:'Медь',silver:'Серебро',ember:'Жар-руда',relic:'Реликт'});
+const finite = value => typeof value === 'number' && Number.isFinite(value);
+const list = value => Array.isArray(value) ? value : [];
+const pos = (node, x = node?.x, y = node?.y) => finite(x) && finite(y) ? {x,y} : null;
+const stationName = site => site?.name || site?.label || 'станция';
+const objectiveIds = o => Array.isArray(o.sites) ? o.sites : typeof o.site === 'string' ? [o.site] : [];
+const focusOf = p => pos(p,p?.x + (finite(p?.w) ? p.w/2 : 0),p?.y + (finite(p?.h) ? p.h/2 : 0));
+const dist2 = (a,b) => (a.x-b.x)**2+(a.y-b.y)**2;
+
+function district(world,id) {
+  if (typeof id !== 'string' || !id) return null;
+  const section = world?.getSite?.(id) || world?.site?.(id) || list(world?.sites).find(s=>s.id===id);
+  return section?.id === id ? section : null;
+}
+function legalPoint(world,node) {
+  const p=pos(node);
+  return p && p.x>=0 && p.y>=0 &&
+    (!finite(world.width) || p.x<world.width) && (!finite(world.height) || p.y<world.height) ? p : null;
+}
+function within(area,p) {
+  return area && finite(area.x) && finite(area.y) && finite(area.w) && finite(area.h) &&
+    p.x>=area.x && p.x<area.x+area.w && p.y>=area.y && p.y<area.y+area.h;
+}
+function nearest(items, focus) {
+  let best=null,bestDist=Infinity;
+  for (const item of items) {
+    if (!item) continue;
+    const d = focus ? dist2(item,focus) : 0;
+    if (d<bestDist) { best=item; bestDist=d; }
+  }
+  return best;
+}
+function active(view) {
+  const goal=view?.activeObjective;
+  const eligible = list(view?.questSites || view?.unlockedSites);
+  return goal && !view.flashback && goal.active !== false && !goal.done && !goal.completed &&
+    typeof goal.id==='string' && eligible.includes(goal.zone) ? goal : null;
+}
+
+function stationMarker(world, zone) {
+  const site=district(world,zone);
+  if (!site) return null;
+  const station=world.getStation?.(zone) || site.station;
+  const here=legalPoint(world,station);
+  if (!here || station.type !== 'station' || station.siteId !== zone) return null;
+  return {...here,targetId:station.id,radius:finite(station.radius)?station.radius:27};
+}
+function transfer({world,view,from,to,goal=null,approach=false}) {
+  if (from===to && !approach || !list(view.travelSites).includes(to)) return null;
+  const site=district(world,to), point=stationMarker(world,from);
+  if (!site || !stationMarker(world,to) || !point) return null;
+  return {
+    ...point, kind:goal?'quest':'travel', mode:'travel', type:'station', zone:from, destinationZone:to,
+    objectiveId:goal?.id ?? null,
+    label:(from===to ? 'Вернуться в район: ' : 'К станции: ') + stationName(site), shortLabel:'К подъёмнику',
+  };
+}
+function roomPoint(world,r) {
+  const whole=legalPoint(world,r);
+  if (!whole || !(r.w>0 && r.h>0)) return null;
+  const at=pos(r,finite(r.spawnX)?r.spawnX+4:r.x+r.w/2,finite(r.spawnY)?r.spawnY+6:r.y+r.h/2);
+  return at && within(r,at) && legalPoint(world,at) ? {...at,radius:13,targetId:r.id} : null;
+}
+function realSite(world,district,pointId) {
+  const local = list(district.storySites).find(s=>s.id===pointId);
+  const point = (world.getPoint?.(pointId) || local);
+  const at = legalPoint(world,point);
+  if (!at || point.type!=='storyPoint' || point.siteId!==district.id || point.id!==pointId) return null;
+  return {...at,targetId:point.id,radius:finite(point.radius)?point.radius:20};
+}
+function enemyPoint(world,enemy,goal) {
+  if (!enemy || enemy.dead || (finite(enemy.hp) && enemy.hp<=0) || enemy.zone!==goal.zone) return null;
+  if (goal.kind && goal.kind!==enemy.kind) return null;
+  const ids=objectiveIds(goal), id=enemy.enemyId || enemy.id;
+  if (!id || (ids.length && !ids.some(wanted=>wanted===id || wanted===enemy.room || wanted===enemy.site))) return null;
+  const p=legalPoint(world,focusOf(enemy));
+  return p ? {...p,radius:12,targetId:id} : null;
+}
+function orePoint(world,site,goal,target) {
+  const kind=goal.item || goal.kind;
+  const material=ORE[kind];
+  const p=legalPoint(world,target);
+  if (!p || material===undefined || target.zone && target.zone!==site.id ||
+      target.kind && target.kind!==kind || finite(target.material) && target.material!==material ||
+      !(within(site.bounds,p) || (!site.bounds && world.siteAt?.(p.x,p.y)?.id===site.id)) ||
+      world.get?.(Math.floor(p.x),Math.floor(p.y))!==material) return null;
+  return {...p,targetId:kind,radius:11};
+}
+
+/**
+ * Resolve an honest current point; null is the explicit unknown state.
+ * Remote quests direct to the current transfer station, not to hidden target
+ * coordinates. UI may call this each frame: it never searches distant tiles.
+ */
+function resolveWaypoint({
+  world,view,currentSiteId,physicalSiteId,checkpointSiteId,player,enemies=[],oreTarget=null,travelSiteId=null,
+}={}) {
+  if (!world || !view || view.flashback) return null;
+  const fieldSite = physicalSiteId === undefined ? currentSiteId : physicalSiteId;
+  const source = fieldSite ?? checkpointSiteId ?? currentSiteId;
+  if (travelSiteId != null) return transfer({world,view,from:source,to:travelSiteId,approach:fieldSite===null});
+  const goal=active(view);
+  if (!goal) return null;
+  if (!LOCAL_SITES.has(goal.event) && !COMBAT.has(goal.event) &&
+      !['room','resource','visit','return'].includes(goal.event)) return null;
+  if (goal.zone!==fieldSite) return transfer({
+    world,view,from:source,to:goal.zone,goal,approach:fieldSite===null,
+  });
+  const here=district(world,fieldSite);
+  if (!here) return null;
+  const focus=focusOf(player);
+  let type, point;
+  if (goal.event==='room') {
+    type='room';
+    const ids=objectiveIds(goal);
+    point=nearest(list(here.rooms).filter(r=>ids.includes(r.id)).map(r=>roomPoint(world,r)),focus);
+  } else if (LOCAL_SITES.has(goal.event)) {
+    type='site';
+    // Campaign supplies only the unconsumed points of this one active goal.
+    const req=view.storyInteraction;
+    if (req?.objectiveId!==goal.id || req.zone!==here.id || req.event!==goal.event) return null;
+    point=nearest(list(req.sites).map(id=>realSite(world,here,id)),focus);
+  } else if (COMBAT.has(goal.event)) {
+    type='enemy';
+    point=nearest(list(enemies).map(e=>enemyPoint(world,e,goal)),focus);
+  } else if (goal.event==='resource') {
+    type='ore';
+    point=orePoint(world,here,goal,oreTarget);
+  } else {
+    type='station';
+    point=stationMarker(world,here.id);
+  }
+  if (!point) return null;
+  const oreLabel=type==='ore' ? 'Жила: ' + ORE_LABELS[goal.item || goal.kind].toLowerCase() : '';
+  const label=goal.label || oreLabel || 'Текущая задача';
+  const shortLabel=oreLabel || (type==='room' ? 'К выработке' : type==='enemy' ? 'К противнику' :
+    type==='station' ? 'К подъёмнику' : view.storyInteraction?.sensor ? 'К датчику' : SHORT_SITE[goal.event] || 'К точке');
+  return {...point,kind:'quest',mode:'on-site',type,zone:here.id,objectiveId:goal.id,label,shortLabel};
+}
+
+/**
+ * Bounded optional probe for actual on-screen ore. Call at a low cadence
+ * from the running view (and only when optional guidance is enabled).
+ * No off-zone scans; candidates are rechecked by resolveWaypoint after mining.
+ */
+function findLocalOre({world,view,currentSiteId,player,area,power}={}) {
+  const goal=active(view), here=district(world,currentSiteId), center=focusOf(player);
+  if (!goal || goal.event!=='resource' || goal.zone!==currentSiteId || !here?.bounds ||
+      !center || !within(here.bounds,center) || typeof world.get!=='function') return null;
+  const kind=goal.item || goal.kind, material=ORE[kind];
+  if (material===undefined || finite(power) && power<HARDNESS[material]) return null;
+  const bounds=here.bounds;
+  const probe=area && finite(area.x) && finite(area.y) && area.w>0 && area.h>0
+    ? area : {x:center.x-58,y:center.y-43,w:116,h:86};
+  const x0=Math.ceil(Math.max(0,bounds.x,probe.x,center.x-58));
+  const x1=Math.floor(Math.min(world.width,bounds.x+bounds.w,probe.x+probe.w,center.x+58));
+  const y0=Math.ceil(Math.max(0,bounds.y,probe.y,center.y-43));
+  const y1=Math.floor(Math.min(world.height,bounds.y+bounds.h,probe.y+probe.h,center.y+43));
+  let best=null,bestD=Infinity;
+  for (let y=y0;y<y1;y++) {
+    const dy=(y+.5-center.y)**2;
+    if (dy>=bestD) continue;
+    for (let x=x0;x<x1;x++) {
+      const d=dy+(x+.5-center.x)**2;
+      if (d>=bestD || world.get(x,y)!==material) continue;
+      bestD=d;
+      best={x:x+.5,y:y+.5,zone:currentSiteId,kind,material};
+    }
+  }
+  return best;
+}
+
+return { resolveWaypoint, findLocalOre };
+})();
 modules["main"] = (() => {
 const { World, HARDNESS, MATERIAL_NAME } = modules["world"];
 const { Engine } = modules["engine"];
@@ -6602,6 +7268,7 @@ const { validateInvestigation } = modules["investigation"];
 const { SAVE_KEY, LEGACY_BACKUP_KEY, HOME_SITE, decodeSave, encodeSave } = modules["save"];
 const { DISPLAY_BOUNDS, screenViewport, meaningfulResize, logicalStage, hasClientAim, stageAim, resizeOrigin, localPhysics } = modules["viewport"];
 const { InputBuffer } = modules["input-buffer"];
+const navigationGuide = modules["navigation"];
 const STEP = 1 / 60;
 const MAX_STEPS = 5;
 const MOBILE_DRAW_INTERVAL = 1000 / 60 - 0.65;
@@ -6647,6 +7314,12 @@ function boot() {
   let saveTimer = 0;
   let recallRemaining = 0;
   let recallDuration = 0;
+  let recallSiteId = null;
+  let checkpointSiteId = HOME_SITE;
+  let lastPhysicalSiteId = null;
+  let visitedSiteIds = new Set();
+  let storyArrows = saved?.storyArrows === true;
+  let guideCache = null;
   let lastDepth = 0;
   let leftStation = false;
   let tripDepth = 0;
@@ -6798,9 +7471,14 @@ function boot() {
           }
         } catch { /* A full storage quota must not stop a normal save. */ }
       }
+      const p = engine.player;
       localStorage.setItem(SAVE_KEY, encodeSave({
-        seed, shaft, muted, activeSite: siteId(),
+        seed, shaft, muted, storyArrows, activeSite: siteId(),
         campaign: campaign.serialize(), mined: world.serializeMined?.(),
+        navigation: {
+          checkpointId: checkpointSiteId, visitedSiteIds: [...visitedSiteIds],
+          position: p.dead ? null : { x: p.x, y: p.y, hp: p.hp },
+        },
       }));
       oldSnapshot = null;
       hasSave = true;
@@ -6830,10 +7508,86 @@ function boot() {
     return world.activeSiteId ?? world.activeSite?.id ?? HOME_SITE;
   }
 
-  function playerZone() {
+  function playerCenter() {
     const p = engine.player;
-    const region = world.getZoneAt?.(p.x + p.w / 2, p.y + p.h / 2);
+    return { x: p.x + p.w / 2, y: p.y + p.h / 2 };
+  }
+
+  function physicalSite() {
+    const { x, y } = playerCenter();
+    return world.getPhysicalSiteAt?.(x, y) ?? world.siteAt?.(x, y) ?? null;
+  }
+
+  function playerZone() {
+    const here = physicalSite();
+    if (here?.id) return here.id;
+    const { x, y } = playerCenter();
+    const region = world.getZoneAt?.(x, y);
     return typeof region === 'string' ? region : region?.siteId ?? region?.id ?? siteId();
+  }
+
+  function stationNearby() {
+    const { x, y } = playerCenter();
+    const point = world.getStationAt?.(x, y, 30) ?? world.getStation?.(siteId());
+    return engine.nearStation(point) ? point : null;
+  }
+
+  function rememberSite(id) {
+    if (!id || visitedSiteIds.has(id)) return false;
+    visitedSiteIds.add(id);
+    guideCache = null;
+    hudDirty = true;
+    scheduleSave();
+    return true;
+  }
+
+  function rememberCheckpoint(id) {
+    const site = world.site?.(id);
+    const station = world.getStation?.(id) ?? site?.station ?? site?.spawn;
+    if (!site || !station || !engine.setCheckpoint(station)) return false;
+    rememberSite(id);
+    if (checkpointSiteId !== id) {
+      checkpointSiteId = id;
+      guideCache = null;
+      hudDirty = true;
+      scheduleSave();
+    }
+    return true;
+  }
+
+  function observeWalk() {
+    if (engine.player.dead) return;
+    const here = physicalSite();
+    const station = stationNearby();
+    const stationId = station?.siteId ?? station?.id;
+    const actual = here?.id ?? stationId ?? null;
+    if (actual) {
+      if (actual !== siteId() && world.activateSite?.(actual)) {
+        lastDepth = 0;
+        guideCache = null;
+        hudDirty = true;
+      }
+      if (actual !== lastPhysicalSiteId) {
+        const first = !visitedSiteIds.has(actual);
+        // Location metadata only: no Engine.enterSite, camera snap, healing
+        // or refilling. A real re-entry matters even if metadata never changed.
+        arrive(actual, 'walk');
+        if (first && !view.flashback) notify('Район: ' + (world.activeSite?.name ?? actual), 2.3);
+        scheduleSave();
+      }
+    } else if (lastPhysicalSiteId) {
+      leaveDistrict('walk');
+    }
+    if (stationId) {
+      if (checkpointSiteId !== stationId) rememberCheckpoint(stationId);
+      // Reaching a real station finishes the return without an old beacon
+      // charge unexpectedly pulling the player back to a different district.
+      if (recallRemaining > 0) {
+        recallRemaining = recallDuration = 0;
+        recallSiteId = null;
+        hudDirty = true;
+      }
+    }
   }
 
   function syncGates() {
@@ -6847,34 +7601,42 @@ function boot() {
 
   function resetExpedition() {
     recallRemaining = recallDuration = lastDepth = tripDepth = 0;
+    recallSiteId = null;
     leftStation = false;
     lastDrillHint = simTick - 120;
   }
 
-  function makeWorld(edits, restoreSite = HOME_SITE) {
+  function makeWorld(edits, restoreSite = HOME_SITE, navigation = null) {
     world = new World(seed, { level: view.endlessLevel || 0 });
     appliedGates = new Set();
+    lastPhysicalSiteId = null;
+    guideCache = null;
     if (edits) world.restoreMined?.(edits);
-    if (restoreSite !== siteId() && world.site?.(restoreSite) &&
-        (restoreSite === HOME_SITE || view.unlockedSites?.includes(restoreSite) ||
-          campaign.canTravel?.(restoreSite) === true)) {
-      world.activateSite?.(restoreSite);
-    }
+    const initial = world.site?.(restoreSite) || world.activeSite;
+    if (initial?.id && initial.id !== siteId()) world.activateSite?.(initial.id);
+    visitedSiteIds = new Set((navigation?.visitedSiteIds ?? []).filter(id => world.site?.(id)));
+    checkpointSiteId = world.site?.(navigation?.checkpointId)?.id ?? initial?.id ?? HOME_SITE;
     syncGates();
     engine = new Engine(world);
+    rememberCheckpoint(checkpointSiteId);
     engine.respawn(stats);
+    if (navigation?.position && engine.restorePosition(navigation.position, stats)) {
+      // A safe pose may be in the connector itself, outside every district.
+      const actual = physicalSite()?.id;
+      if (actual && actual !== siteId()) world.activateSite(actual);
+    } else if (checkpointSiteId !== siteId()) {
+      // Unknown, blocked, flooded or damaged position: preserve the saved HP
+      // and cargo, but start at the validated station instead.
+      world.activateSite?.(checkpointSiteId);
+    }
+    rememberSite(siteId());
     simTick = 0;
     resetExpedition();
     followCamera(true);
     hudDirty = true;
   }
 
-  function nearShop() {
-    const { x, y, w, h } = engine.player;
-    const shop = world.shop;
-    return !!shop && Math.abs(x + w * 0.5 - shop.x) <= 25 &&
-           Math.abs(y + h * 0.5 - shop.y) <= 12;
-  }
+  function nearShop() { return stationNearby() !== null; }
 
   function depth() {
     const p = engine.player;
@@ -6886,9 +7648,21 @@ function boot() {
     return view.needsFinale === true;
   }
 
-  function arrive() {
-    const id = siteId();
-    handleEvent({ type: 'visit', zone: id, site: id, id });
+  function leaveDistrict(via) {
+    if (!lastPhysicalSiteId) return;
+    const id = lastPhysicalSiteId;
+    lastPhysicalSiteId = null;
+    guideCache = null;
+    handleEvent({ type: 'leave', zone: id, site: id, id, via });
+  }
+
+  function arrive(id = physicalSite()?.id, via = 'walk') {
+    if (!id || !world.site?.(id)) return;
+    if (lastPhysicalSiteId && lastPhysicalSiteId !== id) leaveDistrict(via);
+    lastPhysicalSiteId = id;
+    guideCache = null;
+    rememberSite(id);
+    handleEvent({ type: 'visit', zone: id, site: id, id, via });
   }
 
   function activeInteraction() {
@@ -6906,7 +7680,8 @@ function boot() {
         x: point.x, y: point.y,
       };
     }
-    return nearShop() ? { kind: 'shop', label: 'Мастерская', siteId: siteId() } : null;
+    const station = stationNearby();
+    return station ? { kind: 'shop', label: 'Мастерская', siteId: station.siteId ?? station.id } : null;
   }
 
   function canTravelHere() {
@@ -6919,14 +7694,15 @@ function boot() {
         'Пересадка у подъёмника. Вернись кнопкой «Маяк».'));
       return;
     }
-    if (id === siteId()) return;
+    const from = stationNearby();
+    if (id === (from?.siteId ?? from?.id)) return;
     if (typeof id !== 'string' || !world.site?.(id)) {
       notify('Этой станции нет в атласе.');
       return;
     }
     const outcome = campaign.action('travel', id);
     if (!outcome?.ok) {
-      notify(outcome?.message || 'Путь пока закрыт. Продолжи расследование.');
+      notify(outcome?.message || 'Этой станции нет в атласе.');
       return;
     }
     const destination = world.activateSite?.(id);
@@ -6935,26 +7711,22 @@ function boot() {
       return;
     }
     syncGates();
-    if (typeof engine.enterSite === 'function') engine.enterSite(stats);
-    else {
-      const hp = engine.player.hp;
-      engine = new Engine(world);
-      engine.respawn(stats);
-      engine.player.hp = clamp(hp, 1, stats.maxHp);
-    }
+    engine.enterSite(stats);
+    rememberCheckpoint(id);
+    guideCache = null;
     clearInput();
     resetExpedition();
     followCamera(true);
-    refresh();
-    arrive();
-    if (!view.flashback) notify(outcome.message || ('Прибытие: ' + (destination.name ?? id)));
+    arrive(id, 'transit');
+    if (!view.flashback) notify('Прибытие: ' + (destination.name ?? id));
     sound('teleport');
     saveNow();
   }
 
   function recordReturn(via) {
     if (!leftStation && via !== 'recall') return;
-    const zone = siteId();
+    const near = stationNearby();
+    const zone = near?.siteId ?? near?.id ?? siteId();
     const cargo = view.inventory.filter(item => item.count > 0).map(({ id, count }) => ({ id, count }));
     const maxDepth = tripDepth;
     leftStation = false;
@@ -7026,24 +7798,31 @@ function boot() {
       return;
     }
     const level = clamp(Math.floor(stats.recallLevel || 0), 0, RECALL_DELAYS.length - 1);
+    recallSiteId = checkpointSiteId;
     recallRemaining = recallDuration = numeric(stats.recallDelay)
       ? clamp(stats.recallDelay, 0.1, 8) : RECALL_DELAYS[level];
     notify('Маяк вытягивает тебя к подъёмнику…', recallDuration);
     sound('pulse');
   }
 
+  function useCheckpoint(id = checkpointSiteId) {
+    const chosen = world.site?.(id)?.id ?? world.site?.(checkpointSiteId)?.id ?? HOME_SITE;
+    if (chosen !== siteId()) world.activateSite?.(chosen);
+    rememberCheckpoint(chosen);
+    guideCache = null;
+    return chosen;
+  }
+
   function finishRecall() {
-    recallRemaining = 0;
-    if (typeof engine.recall === 'function') engine.recall(stats);
-    else {
-      const health = engine.player.hp;
-      engine.respawn(stats);
-      engine.player.hp = health;
-    }
+    const destination = useCheckpoint(recallSiteId ?? checkpointSiteId);
+    recallRemaining = recallDuration = 0;
+    recallSiteId = null;
+    engine.recall();
+    if (destination !== lastPhysicalSiteId) arrive(destination, 'recall');
     followCamera(true);
     sound('teleport');
     recordReturn('recall');
-    if (!view.flashback) notify('Ты у подъёмника. Груз цел.');
+    if (!view.flashback) notify('Ты у последней станции. Груз цел.');
     scheduleSave();
   }
 
@@ -7063,6 +7842,13 @@ function boot() {
       }
       saveNow();
       hudDirty = true;
+      return;
+    }
+    if (type === 'toggle-story-arrows') {
+      storyArrows = !storyArrows;
+      guideCache = null;
+      hudDirty = true;
+      saveNow();
       return;
     }
     if (type === 'toggle-mute') {
@@ -7085,6 +7871,7 @@ function boot() {
       seed = randomSeed();
       shaft = 0;
       hasSave = paused = shopOpen = false;
+      storyArrows = false;
       toast = '';
       campaign = new Campaign();
       refresh();
@@ -7147,7 +7934,10 @@ function boot() {
   function handleEvent(event) {
     if (!event?.type) return;
     if (event.type === 'pulse' || event.type === 'damage') sound(event.type);
-    const details = { ...event, zone: event.zone ?? playerZone(), site: event.site ?? siteId() };
+    const details = {
+      ...event, zone: event.zone ?? playerZone(), site: event.site ?? siteId(),
+      actorZone: Object.hasOwn(event, 'actorZone') ? event.actorZone : lastPhysicalSiteId,
+    };
     const outcome = campaign.handle(details);
     refresh();
     if (outcome?.message) notify(outcome.message);
@@ -7158,7 +7948,9 @@ function boot() {
     }
     if (event.type === 'death') {
       resetExpedition();
+      const destination = useCheckpoint();
       engine.respawn(stats);
+      if (destination !== lastPhysicalSiteId) arrive(destination, 'death');
       followCamera(true);
       clearInput();
       sound('death');
@@ -7180,6 +7972,7 @@ function boot() {
     };
     if (eventInput.pulsePressed && !stats.pulseLevel) notify('Импульс можно купить в мастерской.');
     const events = engine.step(STEP, eventInput, { ...stats, bagFree: Math.max(0, view.bagCapacity - view.bagUsed) }) ?? [];
+    observeWalk();
     for (const event of events) handleEvent(event);
     const target = engine.drillTarget;
     if (eventInput.drill && target?.blocked && simTick - lastDrillHint >= 120 && !frozen()) {
@@ -7215,6 +8008,37 @@ function boot() {
     if (simTick % 480 === 0) scheduleSave();
   }
 
+  function guideState(now) {
+    const task = view.activeObjective ?? view.storyLog?.activeObjective;
+    if (!storyArrows || screen !== 'game' || !task || view.flashback || finale()) return null;
+    const player = engine.player;
+    let oreTarget = null;
+    if (task.event === 'resource' && lastPhysicalSiteId === task.zone) {
+      // The expensive part is a nearby visible-ore probe. Revalidate the
+      // actual marker, enemy position and route cheaply on each rendered frame.
+      const key = [lastPhysicalSiteId, task.id, task.current, view.bagUsed, camera.w, camera.h].join(':');
+      if (guideCache?.key !== key || now >= guideCache.until) {
+        guideCache = {
+          key, until: now + 250,
+          target: navigationGuide.findLocalOre?.({
+            world, view, currentSiteId: siteId(), player, area: camera, power: stats.drillPower,
+          }) ?? null,
+        };
+      }
+      oreTarget = guideCache.target ?? engine.drillTarget;
+    }
+    const raw = navigationGuide.resolveWaypoint?.({
+      world, view, currentSiteId: siteId(), player, enemies: engine.enemies, oreTarget,
+      checkpointSiteId, physicalSiteId: lastPhysicalSiteId,
+    });
+    return raw && numeric(raw.x) && numeric(raw.y) ? {
+      ...raw,
+      point: { x: raw.x, y: raw.y, label: raw.label, shortLabel: raw.shortLabel, siteId: raw.zone },
+      mode: raw.mode === 'travel' || raw.kind === 'travel' ? 'travel' : 'on-site',
+      text: raw.label,
+    } : null;
+  }
+
   function state(now) {
     const prompt = interactionPrompt();
     const canTravel = canTravelHere();
@@ -7222,7 +8046,8 @@ function boot() {
       screen, paused, shopOpen, nearShop: nearShop(), player: engine.player,
       campaign: view, depth: depth(), toast: now < toastUntil ? toast : '',
       frame: visualFrame, hasSave, muted, seed, shaft,
-      atlas: world.atlas, currentSiteId: siteId(), canTravel,
+      atlas: world.atlas, currentSiteId: siteId(), physicalSiteId: lastPhysicalSiteId, checkpointSiteId,
+      visitedSiteIds: [...visitedSiteIds], storyArrows, nav: guideState(now), canTravel,
       travelReason: canTravel ? '' : 'Пересадка доступна на поверхности у подъёмника.',
       nearStoryInteraction: prompt?.kind === 'story', interactionPrompt: prompt,
       canNextMine: view.canNextMine === true && view.bagUsed === 0,
@@ -7293,7 +8118,7 @@ function boot() {
     }
   }
 
-  makeWorld(saved?.mined, saved?.activeSite);
+  makeWorld(saved?.mined, saved?.activeSite, saved?.navigation);
   window.addEventListener('pagehide', saveNow);
   window.addEventListener('blur', clearInput);
   document.addEventListener('visibilitychange', () => {
