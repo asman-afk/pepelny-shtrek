@@ -2483,7 +2483,9 @@ class Engine {
     this._unbury(p);
     this._syncRooms();
     this._ensurePulseTarget(stats);
-    const move = clamp(finite(input.move, 0), -1, 1);
+    // Existing desktop input retains priority; a touch stick can supply an
+    // independent proportional axis without changing facing or physics units.
+    const move = clamp(finite(input.move, 0) || finite(input.moveX, 0), -1, 1);
     if (move) p.facing = Math.sign(move);
     p.drilling = Boolean(input.drill);
     const oldMode = p.drillMode;
@@ -4015,8 +4017,314 @@ class Campaign {
 
 return { Campaign };
 })();
+modules["touch-input"] = (() => {
+const CONTROLS = new Set(["jump", "drill", "clear", "pulse", "recall"]);
+const COMMIT_ON_UP = new Set(["pulse", "recall"]);
+
+const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+const number = (value, fallback = 0) => Number.isFinite(value) ? value : fallback;
+const stopDefault = (event) => { if (event?.cancelable) event.preventDefault(); };
+const ZERO_STICK = Object.freeze({ moveX: 0, moveY: 0, down: false, x: 0, y: 0 });
+
+function rectOf(node) {
+  const r = node?.getBoundingClientRect?.();
+  if (!r || !(r.width > 0 && r.height > 0)) return null;
+  const left = number(r.left, number(r.x)), top = number(r.top, number(r.y));
+  return { left, top, width: r.width, height: r.height };
+}
+
+function inside(node, event) {
+  const r = rectOf(node);
+  return Boolean(r && Number.isFinite(event.clientX) && Number.isFinite(event.clientY) &&
+    event.clientX >= r.left && event.clientX <= r.left + r.width &&
+    event.clientY >= r.top && event.clientY <= r.top + r.height);
+}
+
+/** Signed analog axis, with a radial pad and a separate hysteretic down gesture. */
+function normalizeStick(dx, dy, radius, previousDown = false, deadzone = 0.15) {
+  const r = Math.max(1, number(radius, 1)), x = number(dx), y = number(dy);
+  const z = clamp(number(deadzone, 0.15), 0, 0.8);
+  const scale = Math.min(1, r / (Math.hypot(x, y) || 1));
+  const px = x * scale, py = y * scale, nx = px / r, ny = py / r;
+  const axis = (u) => {
+    const strength = Math.max(0, (Math.abs(u) - z) / (1 - z));
+    return strength > 0 ? Math.sign(u) * Math.min(1, strength) : 0;
+  };
+  return {
+    moveX: axis(nx), moveY: axis(ny), x: px, y: py,
+    down: ny >= (previousDown ? 0.43 : 0.58) &&
+      ny >= Math.abs(nx) * (previousDown ? 0.43 : 0.56),
+  };
+}
+
+function canvasAim(event, canvas) {
+  const r = rectOf(canvas);
+  if (!r) return null;
+  const w = Math.max(1, number(canvas?.width, r.width));
+  const h = Math.max(1, number(canvas?.height, r.height));
+  return {
+    x: clamp((event.clientX - r.left) / r.width * w, 0, w),
+    y: clamp((event.clientY - r.top) / r.height * h, 0, h),
+  };
+}
+
+/**
+ * Each contact keeps the role it started with. A left thumb, a canvas aiming
+ * finger and the action buttons can all be live at once. The context button
+ * is intentionally not registered here: its normal click opens the shop.
+ */
+function createTouchInput({
+  root,
+  stick = root?.querySelector?.("[data-touch-stick]"),
+  knob = stick?.querySelector?.("[data-touch-knob]"),
+  aimSurface,
+  enabled = true,
+  onPress,
+  onRelease,
+  onCancel,
+  mapAim = canvasAim,
+  deadzone = 0.15,
+  radiusRatio = 0.41,
+} = {}) {
+  const doc = (root || aimSurface)?.ownerDocument || null;
+  const win = doc?.defaultView || null;
+  const pointers = new Map();
+  const controls = new Map();
+  const heldElements = new Map();
+  const teardown = [];
+  let allowed = enabled !== false, disposed = false;
+  let stickId = null, aimId = null, stickState = ZERO_STICK, aimState = null;
+  const permitsInput = () => !disposed && allowed && (typeof enabled !== "function" || enabled());
+
+  function listen(node, name, listener, opts) {
+    if (!node?.addEventListener) return;
+    node.addEventListener(name, listener, opts);
+    teardown.push(() => node.removeEventListener(name, listener, opts));
+  }
+  function capture(record) {
+    try { record.element?.setPointerCapture?.(record.id); } catch {
+      // The window listeners also finish synthetic, cancelled, or uncaptured pointers.
+    }
+  }
+  function release(record) {
+    try {
+      const node = record.element;
+      if (node?.releasePointerCapture && (!node.hasPointerCapture || node.hasPointerCapture(record.id))) {
+        node.releasePointerCapture(record.id);
+      }
+    } catch { /* No longer captured. */ }
+  }
+  function renderStick() {
+    const active = stickId != null;
+    const vars = stick?.style;
+    if (vars) {
+      vars.setProperty("--stick-x", Math.round(stickState.x * 4) / 4 + "px");
+      vars.setProperty("--stick-y", Math.round(stickState.y * 4) / 4 + "px");
+    }
+    if (active) stick?.setAttribute?.("data-touch-active", "");
+    else stick?.removeAttribute?.("data-touch-active");
+    // Usually the variables inherit; this also supports a separately mounted thumb.
+    if (knob && !stick?.contains?.(knob)) {
+      knob.style?.setProperty("--stick-x", Math.round(stickState.x * 4) / 4 + "px");
+      knob.style?.setProperty("--stick-y", Math.round(stickState.y * 4) / 4 + "px");
+    }
+  }
+  function updateStick(record, event) {
+    const x = number(event.clientX, record.cx) - record.cx;
+    const y = number(event.clientY, record.cy) - record.cy;
+    stickState = normalizeStick(x, y, record.radius, stickState.down, deadzone);
+    renderStick();
+  }
+  function updateAim(event) {
+    if (!Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return false;
+    const point = mapAim?.(event, aimSurface);
+    if (!Number.isFinite(point?.x) || !Number.isFinite(point?.y)) return false;
+    aimState = { x: point.x, y: point.y, clientX: event.clientX, clientY: event.clientY };
+    return true;
+  }
+  function add(record) {
+    pointers.set(record.id, record);
+    if (record.control) controls.set(record.control, (controls.get(record.control) || 0) + 1);
+    if (record.role === "button") {
+      heldElements.set(record.element, (heldElements.get(record.element) || 0) + 1);
+      record.element.classList?.add("is-held");
+    }
+    capture(record);
+  }
+  function drop(record) {
+    pointers.delete(record.id);
+    if (record.control) {
+      const count = (controls.get(record.control) || 0) - 1;
+      if (count > 0) controls.set(record.control, count);
+      else controls.delete(record.control);
+    }
+    if (record.role === "button") {
+      const count = (heldElements.get(record.element) || 0) - 1;
+      if (count > 0) heldElements.set(record.element, count);
+      else {
+        heldElements.delete(record.element);
+        record.element.classList?.remove("is-held");
+      }
+    }
+    if (record.role === "stick" && stickId === record.id) {
+      stickId = null;
+      stickState = ZERO_STICK;
+      renderStick();
+    } else if (record.role === "aim" && aimId === record.id) {
+      aimId = null;
+      aimState = null;
+    }
+  }
+  function emitPress(record, event) {
+    record.pressEmitted = true;
+    onPress?.(record.control, event);
+  }
+  function info(record, cancelled, reason) {
+    return {
+      pointerId: record.id, cancelled, reason, role: record.role,
+      stillPressed: controls.has(record.control),
+    };
+  }
+  function cancelPress(record, event, reason) {
+    if (record.pressEmitted) onCancel?.(record.control, event, record.id, reason);
+  }
+  function reset(reason = "reset", event = null) {
+    const all = [...pointers.values()];
+    pointers.clear();
+    controls.clear();
+    for (const node of heldElements.keys()) node.classList?.remove("is-held");
+    heldElements.clear();
+    stickId = aimId = null;
+    aimState = null;
+    stickState = ZERO_STICK;
+    if (all.some((r) => r.role === "stick")) renderStick();
+    for (const record of all) {
+      release(record);
+      if (!record.control) continue;
+      cancelPress(record, event, reason);
+      onRelease?.(record.control, event, info(record, true, reason));
+    }
+  }
+  function ready(event) {
+    if (permitsInput()) return true;
+    if (pointers.size) reset("disabled", event);
+    return false;
+  }
+  function newPointer(event) {
+    return Number.isFinite(event.pointerId) && !pointers.has(event.pointerId) &&
+      (event.pointerType === "touch" || event.button == null || event.button === 0) && ready(event);
+  }
+
+  function padDown(event) {
+    if (!newPointer(event)) return;
+    const target = event.target;
+    if (stick && (target === stick || stick.contains?.(target))) {
+      if (stickId != null) { stopDefault(event); return; }
+      const bounds = rectOf(stick);
+      if (!bounds) return;
+      const record = {
+        id: event.pointerId, role: "stick", element: stick,
+        cx: bounds.left + bounds.width / 2, cy: bounds.top + bounds.height / 2,
+        radius: Math.min(bounds.width, bounds.height) * clamp(number(radiusRatio, 0.41), 0.18, 0.55),
+      };
+      stopDefault(event);
+      stickId = record.id;
+      add(record);
+      updateStick(record, event);
+      return;
+    }
+    const button = target?.closest?.("[data-control]");
+    if (!button || !root?.contains?.(button) || button.disabled || button.hidden) return;
+    const control = button.getAttribute?.("data-control") || button.dataset?.control;
+    if (!CONTROLS.has(control)) return;
+    const deferred = COMMIT_ON_UP.has(control);
+    stopDefault(event);
+    if (deferred && controls.has(control)) return;
+    const record = { id: event.pointerId, role: "button", element: button, control, deferred, left: false };
+    add(record);
+    if (!deferred) emitPress(record, event);
+  }
+  function aimDown(event) {
+    // Mouse and pen keep the existing desktop canvas path.
+    if (event.pointerType !== "touch" || !newPointer(event)) return;
+    stopDefault(event);
+    if (aimId != null || !updateAim(event)) return;
+    const record = { id: event.pointerId, role: "aim", element: aimSurface, control: "drill" };
+    aimId = record.id;
+    add(record);
+    // The press callback may read the aim here to latch a tap shorter than a frame.
+    emitPress(record, event);
+  }
+  function move(event) {
+    const record = pointers.get(event.pointerId);
+    if (!record || !ready(event)) return;
+    stopDefault(event);
+    if (record.role === "stick") updateStick(record, event);
+    else if (record.role === "aim") updateAim(event);
+    else if (record.deferred && !inside(record.element, event)) record.left = true;
+  }
+  function finish(event, reason) {
+    const record = pointers.get(event.pointerId);
+    if (!record) return;
+    if (reason === "lost" && event.target && event.target !== record.element && event.target !== doc && event.target !== win) return;
+    stopDefault(event);
+    const valid = reason === "up" && permitsInput() &&
+      (!record.deferred || !record.left && !record.element.disabled && inside(record.element, event));
+    const outcome = valid ? "up" : reason === "up" ? "outside" : reason;
+    drop(record);
+    release(record);
+    if (!record.control) return;
+    if (!valid) cancelPress(record, event, outcome);
+    else if (record.deferred) emitPress(record, event);
+    onRelease?.(record.control, event, info(record, !valid, outcome));
+  }
+
+  listen(root, "pointerdown", padDown, { passive: false });
+  listen(aimSurface, "pointerdown", aimDown, { passive: false });
+  listen(win, "pointermove", move, { capture: true, passive: false });
+  listen(win, "pointerup", (event) => finish(event, "up"), true);
+  listen(win, "pointercancel", (event) => finish(event, "cancel"), true);
+  listen(win, "lostpointercapture", (event) => finish(event, "lost"), true);
+  listen(win, "blur", (event) => reset("blur", event));
+  listen(win, "pagehide", (event) => reset("pagehide", event));
+  listen(win, "resize", (event) => reset("resize", event));
+  listen(win, "orientationchange", (event) => reset("orientation", event));
+  listen(win?.screen?.orientation, "change", (event) => reset("orientation", event));
+  listen(doc, "visibilitychange", (event) => { if (doc.hidden) reset("hidden", event); });
+
+  return {
+    sample() {
+      ready();
+      const stickActive = stickId != null, aimActive = aimId != null && aimState != null;
+      return {
+        active: stickActive, stickActive,
+        move: stickState.moveX, moveX: stickState.moveX, moveY: stickState.moveY,
+        stickDown: stickState.down, aimDown: !aimActive && stickState.down, aimActive,
+        aimX: aimState?.x ?? null, aimY: aimState?.y ?? null,
+        aimClientX: aimState?.clientX ?? null, aimClientY: aimState?.clientY ?? null,
+      };
+    },
+    pressed(control) { return ready() && controls.has(control); },
+    reset,
+    clear: reset,
+    setEnabled(value) {
+      allowed = Boolean(value);
+      if (!allowed) reset("disabled");
+    },
+    destroy() {
+      if (disposed) return;
+      disposed = true;
+      reset("destroy");
+      for (const detach of teardown.splice(0)) detach();
+    },
+  };
+}
+
+return { normalizeStick, createTouchInput };
+})();
 modules["ui"] = (() => {
 // Interface, input and original code-drawn pixel art for Пепельный штрек.
+const { createTouchInput } = modules["touch-input"];
 const CLAMP = (n, a, b) => Math.max(a, Math.min(b, n));
 const number = (n, fallback = 0) => Number.isFinite(n) ? n : fallback;
 const natural = (n) => Math.max(0, Math.round(number(n)));
@@ -4688,7 +4996,7 @@ function audioRack() {
   return { unlock, setMuted, play };
 }
 
-function createUI({ onAction = () => {} } = {}) {
+function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
   const byId = (id) => document.getElementById(id);
   const els = Object.fromEntries([
     'game-shell', 'scene', 'title-screen', 'start-label', 'title-reset', 'pause-button', 'hud', 'hud-hp', 'hud-bag', 'hud-depth',
@@ -4698,7 +5006,8 @@ function createUI({ onAction = () => {} } = {}) {
     'sell-button', 'sell-value', 'upgrades', 'market-assay', 'assay-label', 'assay-info', 'company-row', 'company-button', 'company-note', 'company-price',
     'new-mine-row', 'new-mine-title', 'new-mine-note', 'new-mine-button', 'pause-sound', 'reset-button',
     'flashback-text', 'flashback-lines', 'finale-earned', 'objective-line', 'objective-stamp', 'objective-text',
-    'recall-label', 'touch-recall-label', 'atlas-button', 'journal-button', 'interaction-label',
+    'recall-label', 'touch-recall-label', 'touch-pulse-label', 'touch-joystick', 'joystick-thumb', 'touch-hint',
+    'atlas-button', 'journal-button', 'interaction-label',
     'atlas-size', 'atlas-count', 'atlas-zones', 'atlas-pins', 'atlas-edge', 'atlas-list',
     'site-state', 'site-title', 'site-position', 'site-detail', 'travel-button', 'company-progress',
     'journal-count', 'journal-chapter', 'journal-summary', 'journal-progress', 'journal-objectives',
@@ -4709,19 +5018,30 @@ function createUI({ onAction = () => {} } = {}) {
   const dialog = els.dialog;
   const panels = Array.from(dialog.querySelectorAll('[data-panel]'));
   const muteButtons = Array.from(document.querySelectorAll('[data-action="toggle-mute"]'));
-  const controlButtons = Array.from(document.querySelectorAll('[data-control]'));
+  const controlButtons = Array.from(els['touch-pad'].querySelectorAll('[data-control]'));
+  const buttonsByControl = new Map(controlButtons.map((button) => [button.dataset.control,button]));
   const edges = { jumpPressed: false, pulsePressed: false, interactPressed: false, recallPressed: false };
   const edgeNames = { jump: 'jumpPressed', pulse: 'pulsePressed', interact: 'interactPressed', recall: 'recallPressed' };
   const keys = new Map();
-  const pad = new Map();
+  const pointerTaps = new Map(); // one pending edge per physical pointer
+  const moduleOwners = new Map();
+  const releaseActions = new Set(['pulse','recall']);
+  const allowedPad = new Set(['left','right','down','jump','drill','clear','pulse','recall']);
   const audio = audioRack();
-  const coarse = window.matchMedia('(any-pointer: coarse)');
+  const coarse = window.matchMedia('(pointer: coarse)');
+  const noHover = window.matchMedia('(hover: none)');
   const reduce = window.matchMedia('(prefers-reduced-motion: reduce)');
-  let touch = Boolean(coarse.matches || navigator.maxTouchPoints);
+  const prefersTouch = () => Boolean(coarse.matches || (noHover.matches && navigator.maxTouchPoints > 0));
+  let usedTouch = false;
+  let touch = prefersTouch();
   let pendingDrill = false, pendingClear = false;
-  let transientAim = null;
   let pointerAim = null;
   let pointerDrag = null;
+  let touchInput = null;
+  let touchSample = null;
+  let lastAim = null;
+  let contextualClick = false;
+  let hints = null;
   let mode = '';
   let localMode = '';
   let current = { screen: 'title' };
@@ -4754,16 +5074,16 @@ function createUI({ onAction = () => {} } = {}) {
       node.style.setProperty('--value', v + '%');
     }
   };
-  const gameLive = () => current.screen === 'game' && !mode && !localMode && !current.paused &&
-    !current.shopOpen && !current.campaign?.flashback && !needsFinale(current.campaign);
+  const gameLive = () => current.screen === 'game' && !mode && !localMode && !shell.inert && !current.paused &&
+    !current.shopOpen && !current.investigationOpen && !current.inputBlocked &&
+    !current.campaign?.flashback && !needsFinale(current.campaign);
   const action = (type, id) => {
     if (id === undefined) onAction({ type });
     else onAction({ type, id });
   };
   const pressed = (control) => {
-    for (const v of keys.values()) if (v === control) return true;
-    for (const v of pad.values()) if (v.control === control) return true;
-    return false;
+    for (const key of keys.values()) if (key === control) return true;
+    return Boolean(touchInput?.pressed(control));
   };
   const enterControl = (control) => {
     if (!gameLive()) return;
@@ -4773,103 +5093,163 @@ function createUI({ onAction = () => {} } = {}) {
       pendingClear = control === 'clear' || pressed('clear-mode');
     }
   };
+  function rememberTap(control, event, aim = null, moduleOwns = false) {
+    if (!gameLive()) return;
+    const id=event?.pointerId;
+    if (!Number.isFinite(id) || releaseActions.has(control)) {
+      enterControl(control);
+      return;
+    }
+    if (control === 'jump' || control === 'drill' || control === 'clear') {
+      pointerTaps.set(id,{
+        control, clear: control === 'clear' || pressed('clear-mode'),
+        aim, touch: event.pointerType === 'touch', released: false, moduleOwns
+      });
+    }
+  }
   const releaseCapture = (target, id) => {
     try { if (target.hasPointerCapture(id)) target.releasePointerCapture(id); } catch { /* may already be gone */ }
   };
   const clearInput = () => {
     keys.clear();
-    const capturedPad = Array.from(pad);
-    pad.clear();
-    for (const [id, item] of capturedPad) {
-      item.node.classList.remove('is-held');
-      releaseCapture(item.node, id);
-    }
+    pointerTaps.clear();
+    moduleOwners.clear();
+    // The module releases its own pointer owners and recenters the stick.
+    touchInput?.reset();
     for (const k of Object.keys(edges)) edges[k] = false;
     pendingDrill = pendingClear = false;
-    transientAim = null;
-    pointerAim = null;
+    pointerAim = lastAim = touchSample = null;
     if (pointerDrag) {
       const i = pointerDrag.id;
       pointerDrag = null;
       releaseCapture(canvas, i);
     }
   };
-  const readInput = () => {
-    if (!gameLive()) {
-      return { move: 0, jump: false, jumpPressed: false, drill: false, drillClear: false, aimX: null, aimY: null, aimDown: false, pulsePressed: false, interactPressed: false, recallPressed: false };
-    }
-    const aim = pointerDrag?.aim ?? transientAim ?? pointerAim;
-    const jump = pressed('jump');
-    const drill = pressed('drill') || pressed('clear') || pointerDrag !== null || pendingDrill;
-    const value = {
-      move: Number(pressed('right')) - Number(pressed('left')),
-      jump, drill,
-      drillClear: drill && (pressed('clear-mode') || pressed('clear') || pendingClear),
-      aimX: aim?.x ?? null, aimY: aim?.y ?? null, aimDown: pressed('down'),
-      ...edges
-    };
-    for (const k of Object.keys(edges)) edges[k] = false;
-    pendingDrill = pendingClear = false;
-    transientAim = null;
-    return value;
-  };
   const stagePoint = (event) => {
     const b = canvas.getBoundingClientRect();
     return {
       x: CLAMP((event.clientX - b.left) * canvas.width / (b.width || 1), 0, canvas.width - 1),
-      y: CLAMP((event.clientY - b.top) * canvas.height / (b.height || 1), 0, canvas.height - 1)
+      y: CLAMP((event.clientY - b.top) * canvas.height / (b.height || 1), 0, canvas.height - 1),
+      clientX: event.clientX, clientY: event.clientY
     };
   };
-
-  canvas.addEventListener('pointermove', (event) => {
-    if (!gameLive()) return;
-    if (pointerDrag?.id === event.pointerId) {
-      pointerDrag.aim = stagePoint(event);
-      if (pendingDrill) transientAim = pointerDrag.aim;
+  const readInput = () => {
+    if (!gameLive()) {
+      lastAim = touchSample = null;
+        return { move: 0, jump: false, jumpPressed: false, drill: false, drillClear: false,
+        aimX: null, aimY: null, aimClientX: null, aimClientY: null, aimDown: false,
+        pulsePressed: false, interactPressed: false, recallPressed: false };
     }
-    if (event.pointerType !== 'touch') pointerAim = stagePoint(event);
+    const sampled=touchInput?.sample();
+    touchSample=sampled || null;
+    const stick=Boolean(sampled?.stickActive);
+    const axis=stick ? CLAMP(number(sampled.move),-1,1) : Number(pressed('right'))-Number(pressed('left'));
+    let tapAim=null, tapAimId=null, touchAimWasTapped=false;
+    let tapDrillId=null, tapClear=false, jumpPointerIds=null;
+    for(const [id,tap] of pointerTaps) {
+      if(tap.aim) {
+        tapAim=tap.aim;
+        tapAimId=id;
+        touchAimWasTapped=tap.touch;
+      }
+      if(tap.control==='jump') (jumpPointerIds ??= []).push(id);
+      else {
+        tapDrillId=id;
+        tapClear ||= tap.clear;
+      }
+    }
+    let touchAimId=null, heldDrillId=null, heldClearId=null;
+    for(const [id,owner] of moduleOwners) {
+      if(owner.aim) touchAimId=id;
+      else if(owner.control==='clear') heldClearId=id;
+      else if(owner.control==='drill') heldDrillId=id;
+    }
+    const touchAim = sampled?.aimActive ? {
+      x: sampled.aimX, y: sampled.aimY, clientX: sampled.aimClientX, clientY: sampled.aimClientY
+    } : null;
+    const aim=touchAim ?? pointerDrag?.aim ?? tapAim ?? pointerAim;
+    const jump=pressed('jump');
+    const drill=pressed('drill') || pressed('clear') || Boolean(touchAim || pointerDrag || pendingDrill || tapDrillId!=null);
+    const drillClear=drill && (pressed('clear-mode') || pressed('clear') || pendingClear || tapClear);
+    const drillPointerId=drill ? (touchAim ? touchAimId : pointerDrag?.id ?? tapAimId ??
+      (drillClear ? heldClearId : null) ?? heldDrillId ?? tapDrillId) : null;
+    const value={
+      move:axis, ...(stick ? {moveX:axis} : {}),
+      jump, drill, drillClear, drillPointerId,
+      aimX:Number.isFinite(aim?.x) ? aim.x : null, aimY:Number.isFinite(aim?.y) ? aim.y : null,
+      aimClientX:Number.isFinite(aim?.clientX) ? aim.clientX : null,
+      aimClientY:Number.isFinite(aim?.clientY) ? aim.clientY : null,
+      aimDown:pressed('down') || Boolean(sampled?.aimDown && !touchAim && !touchAimWasTapped),
+      ...edges, jumpPressed:edges.jumpPressed || Boolean(jumpPointerIds),
+      jumpKeyboardPressed:edges.jumpPressed, jumpPointerIds
+    };
+    lastAim=aim && Number.isFinite(aim.x) && Number.isFinite(aim.y) ? aim : null;
+    for (const k of Object.keys(edges)) edges[k] = false;
+    pointerTaps.clear();
+    pendingDrill = pendingClear = false;
+    return value;
+  };
+
+  touchInput=createTouchInput({
+    root:els['touch-pad'], stick:els['touch-joystick'], knob:els['joystick-thumb'],
+    aimSurface:canvas, enabled:gameLive, mapAim:stagePoint,
+    onPress(control,event) {
+      if(releaseActions.has(control)) {
+        enterControl(control);
+        return;
+      }
+      const aim=control==='drill' && event?.target===canvas ? stagePoint(event) : null;
+      if(Number.isFinite(event?.pointerId)) moduleOwners.set(event.pointerId,{control,aim:Boolean(aim)});
+      rememberTap(control,event,aim,true);
+    },
+    onRelease(_control,_event,info) {
+      moduleOwners.delete(info.pointerId);
+      const latch=pointerTaps.get(info.pointerId);
+      if(latch && !info.cancelled) latch.released=true;
+    },
+    onCancel(_control,event,id) {
+      const owner=id ?? event?.pointerId;
+      pointerTaps.delete(owner);
+      moduleOwners.delete(owner);
+      if(Number.isFinite(owner)) onInputCancel(owner);
+    }
+  });
+
+  // The touch adapter owns touch pointer IDs on the scene. Keep keyboard, mouse and pen independent.
+  canvas.addEventListener('pointermove', (event) => {
+    if (event.pointerType === 'touch' || !gameLive()) return;
+    const aim=stagePoint(event);
+    if (pointerDrag?.id === event.pointerId) {
+      pointerDrag.aim=aim;
+      const latch=pointerTaps.get(event.pointerId);
+      if(latch) latch.aim=aim;
+    }
+    pointerAim=aim;
   });
   canvas.addEventListener('pointerleave', (event) => {
     if (event.pointerType !== 'touch') pointerAim = null;
   });
   canvas.addEventListener('pointerdown', (event) => {
-    if (!gameLive() || pointerDrag || event.button !== 0) return;
-    if (event.pointerType === 'touch') touch = true;
-    const aim = stagePoint(event);
-    pointerDrag = { id: event.pointerId, aim };
-    transientAim = aim;
-    if (event.pointerType !== 'touch') pointerAim = aim;
-    pendingDrill = true;
-    pendingClear = pressed('clear-mode');
+    if (event.pointerType === 'touch' || !gameLive() || pointerDrag || event.button !== 0) return;
+    const aim=stagePoint(event);
+    pointerDrag={id:event.pointerId,aim};
+    pointerAim=aim;
+    rememberTap('drill',event,aim);
     try { canvas.setPointerCapture(event.pointerId); } catch { /* not every pointer can be captured */ }
     event.preventDefault();
   });
   canvas.addEventListener('contextmenu', (event) => { if (gameLive()) event.preventDefault(); });
 
-  for (const node of controlButtons) {
-    // A held tool can act immediately, but opening a dialog on pointerdown
-    // exposes its buttons to the remainder of the same touch gesture.
-    if (node.dataset.control === 'interact') continue;
-    node.addEventListener('pointerdown', (event) => {
-      if (!gameLive() || event.button !== 0 || pad.has(event.pointerId)) return;
-      if (event.pointerType === 'touch') touch = true;
-      const control = node.dataset.control;
-      pad.set(event.pointerId, { node, control });
-      node.classList.add('is-held');
-      enterControl(control);
-      try { node.setPointerCapture(event.pointerId); } catch { /* may be synthetic */ }
-      event.preventDefault();
-    });
-  }
   function endPointer(event) {
-    if (pointerDrag?.id === event.pointerId) {
-      pointerDrag = null;
-      if (event.pointerType === 'touch') pointerAim = null;
+    const up=event.type==='pointerup', id=event.pointerId;
+    if (moduleOwners.has(id) || pointerTaps.get(id)?.moduleOwns) return;
+    const latch=pointerTaps.get(id), drag=pointerDrag?.id===id;
+    if(latch) {
+      if(up) latch.released=true;
+      else if(event.type==='pointercancel' || !latch.released) pointerTaps.delete(id);
     }
-    if (!pad.has(event.pointerId)) return;
-    const { node } = pad.get(event.pointerId);
-    pad.delete(event.pointerId);
-    if (![...pad.values()].some((item) => item.node === node)) node.classList.remove('is-held');
+    if(!up && (drag || latch && !latch.released)) onInputCancel(id);
+    if(drag) pointerDrag=null;
   }
   window.addEventListener('pointerup', endPointer, true);
   window.addEventListener('pointercancel', endPointer, true);
@@ -4877,14 +5257,24 @@ function createUI({ onAction = () => {} } = {}) {
   window.addEventListener('blur', clearInput);
   document.addEventListener('visibilitychange', () => { if (document.hidden) clearInput(); });
   document.addEventListener('pointerdown', (event) => {
-    if (event.pointerType === 'touch') touch = true;
+    if (event.pointerType === 'touch') {
+      usedTouch=touch=true;
+      if (!pointerDrag) pointerAim=null;
+      if (current.screen==='game') {
+        shell.classList.add('touch-ui');
+        hide(els['touch-pad'],false);
+        hide(els['keyboard-strip'],true);
+      }
+    }
     audio.unlock(event);
   }, true);
   document.addEventListener('keydown', audio.unlock, true);
-  coarse.addEventListener?.('change', (event) => { touch = Boolean(event.matches || navigator.maxTouchPoints); });
+  const syncModality=()=>{touch=usedTouch || prefersTouch();};
+  coarse.addEventListener?.('change', syncModality);
+  noHover.addEventListener?.('change', syncModality);
 
-  const modalFocusable = () => Array.from(dialog.querySelectorAll('button:not(:disabled), a[href], [tabindex="0"]'))
-    .filter((node) => !node.closest('[hidden]'));
+  const modalFocusable = () => Array.from(dialog.querySelectorAll('button:not(:disabled), a[href], summary, [tabindex="0"]'))
+    .filter((node) => !node.closest('[hidden],[inert]') && node.getClientRects().length);
   const queueFocus = (node) => {
     cancelAnimationFrame(requestFocus);
     requestFocus = requestAnimationFrame(() => {
@@ -4988,8 +5378,8 @@ function createUI({ onAction = () => {} } = {}) {
     queueFocus(['shop', 'flashback', 'atlas', 'journal'].includes(next) ? dialog : (primary || dialog));
   }
   function onButton(event) {
-    const node = event.target.closest('button');
-    if (!node || node.disabled) return;
+    const node = event.target.closest?.('button');
+    if (!node || node.disabled || node.closest('[hidden],[inert]') || (mode && !dialog.contains(node))) return;
     const next = node.dataset.local;
     if (['help', 'reset', 'atlas', 'journal'].includes(next)) {
       showLocal(next);
@@ -5011,8 +5401,11 @@ function createUI({ onAction = () => {} } = {}) {
       }
       action(node.dataset.action, node.dataset.id);
     } else if (node.dataset.control === 'interact') {
-      if (gameLive()) action('interact');
-    } else if (node.dataset.control && event.detail === 0) {
+      if (gameLive() && !contextualClick) {
+        contextualClick=true;
+        action('interact');
+      }
+    } else if (allowedPad.has(node.dataset.control) && event.detail === 0 && !event.pointerType) {
       enterControl(node.dataset.control);
     }
   }
@@ -5230,7 +5623,21 @@ function createUI({ onAction = () => {} } = {}) {
     if (site) button.dataset.id = site.id;
     else button.removeAttribute('data-id');
   }
+  let journalReadout=byId('journal-mobile-stats');
+  if(!journalReadout && els['journal-summary']) {
+    journalReadout=document.createElement('p');
+    journalReadout.id='journal-mobile-stats';
+    journalReadout.hidden=true;
+    els['journal-summary'].after(journalReadout);
+  }
   function updateJournal(c) {
+    const journalWallet=integer(c.coins)+' ¤';
+    const journalFund=Number.isFinite(c.escrow) ? ' · Взнос '+integer(c.escrow)+' / '+integer(c.companyPrice ?? c.goal)+' ¤' : '';
+    const pulseLevel=c.upgrades?.find((item)=>item.id==='pulse')?.level;
+    const left=Math.max(0,number(current.pulseRemaining));
+    const journalPulse=pulseLevel===0?' · Импульс не куплен':left>.1?' · Импульс: '+Math.ceil(left)+' с':' · Импульс готов';
+    hide(journalReadout,!touch);
+    setText(journalReadout,'Кошелёк '+journalWallet+journalFund+journalPulse);
     const log = c.storyLog || {};
     const tasks = Array.isArray(log.objectives) ? log.objectives : [];
     const archive = Array.isArray(log.archive) ? log.archive.filter(a => a && a.unlocked !== false) : [];
@@ -5335,6 +5742,7 @@ function createUI({ onAction = () => {} } = {}) {
 
   function update(state) {
     current = state || { screen: 'title' };
+    contextualClick=false;
     const game = current.screen === 'game';
     const c = current.campaign || {};
     const bag = natural(c.bagUsed);
@@ -5398,7 +5806,26 @@ function createUI({ onAction = () => {} } = {}) {
       setText(els['shaft-label'], here ? atlasLabel(here).toUpperCase() :
         'ШТРЕК ' + String(Math.max(1, natural(c.mineNumber || endless || 1))).padStart(2, '0'));
       setText(els['recall-label'], recall > .1 ? 'маяк · ' + Math.ceil(recall) + ' с' : 'маяк');
-      setText(els['touch-recall-label'], recall > .1 ? Math.ceil(recall) + ' с' : 'Маяк');
+      const recallButton=buttonsByControl.get('recall');
+      const pulseButton=buttonsByControl.get('pulse');
+      const pulseLeft=remaining > .1 ? Math.ceil(remaining) : 0;
+      const recallLeft=recall > .1 ? Math.ceil(recall) : 0;
+      const pulseCaption=pulseLocked?'Импульс':pulseLeft?pulseLeft+' с':'Импульс';
+      const pulseState=pulseLocked?'locked':pulseLeft?'charging':'ready';
+      const recallState=recallLeft?'charging':'ready';
+      setText(els['touch-recall-label'] || recallButton?.querySelector('small'),recallLeft?recallLeft+' с':'Маяк');
+      setText(els['touch-pulse-label'] || pulseButton?.querySelector('small'),pulseCaption);
+      setAttr(pulseButton,'data-status',pulseState);
+      setAttr(recallButton,'data-status',recallState);
+      setAttr(pulseButton,'aria-label',pulseLocked?'Импульс: не куплен':pulseLeft?'Импульс, готов через '+pulseLeft+' с':'Импульс');
+      setAttr(recallButton,'aria-label',recallLeft?'Маяк поднимает, '+recallLeft+' с':'Маяк: домой');
+      hints ||= els['touch-hint'] || els['touch-pad'].querySelector('[data-touch-hint]');
+      if(hints) {
+        hide(hints,!touch);
+        setText(hints,'Слева джойстик. Вниз + «Бур» — бурить под собой; «Прыжок» отдельно. ' +
+          'Удерживай палец на поле для прицела и добычи. «Пробой» расчистит камень и оставит жилы. ' +
+          'Импульс и маяк срабатывают, когда отпускаешь кнопку. Мастерская и сюжетные точки открываются кнопкой на поле; атлас и журнал сверху.');
+      }
       const log = c.storyLog, objective = log?.activeObjective;
       const goalDescription = (typeof c.objective === 'string' && c.objective) ||
         objective?.hint || objective?.label || log?.summary || '';
@@ -5484,11 +5911,12 @@ function createUI({ onAction = () => {} } = {}) {
         if(ex.progress>0) ctx.fillRect(x-4,y+5,Math.max(1,Math.floor(9*CLAMP(ex.progress,0,1))),1);
       }
     }
-    const aim = pointerDrag?.aim || pointerAim;
+    const aim = Number.isFinite(state?.aimScreenX) && Number.isFinite(state?.aimScreenY) ?
+      {x:state.aimScreenX,y:state.aimScreenY} : lastAim;
     if (!aim) return;
     const x = Math.round(aim.x);
     const y = Math.round(aim.y);
-    const active = Boolean(pointerDrag || pressed('drill'));
+    const active = Boolean(pointerDrag || touchSample?.aimActive || pressed('drill') || pressed('clear'));
     const w = active ? 4 : 3;
     ctx.save();
     ctx.fillStyle = active ? '#ffd290eb' : '#f2dbc7ad';
@@ -5905,6 +6333,144 @@ function encodeSave({ campaign, seed, shaft, muted, activeSite, mined }) {
 
 return { SAVE_KEY, LEGACY_BACKUP_KEY, SAVE_VERSION, HOME_SITE, decodeSave, encodeSave };
 })();
+modules["viewport"] = (() => {
+// Logical pixels, not device pixels: a DPR-3 phone does not render 9× the map.
+const DISPLAY_BOUNDS = Object.freeze({
+  width: 384, height: 216, portraitHeight: 380, pixels: 384 * 216,
+  physicsWidth: 412, physicsHeight: 244, margin: 14,
+  localPhysicsWidth: 216, localPhysicsHeight: 160,
+});
+
+const good = value => typeof value === 'number' && Number.isFinite(value);
+const extent = value => good(value) && value > 0;
+const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+const quarter = value => Math.round(value * 4) / 4;
+
+function screenViewport(visual, innerWidth, innerHeight) {
+  return {
+    width: quarter(extent(visual?.width) ? visual.width : extent(innerWidth) ? innerWidth : DISPLAY_BOUNDS.width),
+    height: quarter(extent(visual?.height) ? visual.height : extent(innerHeight) ? innerHeight : DISPLAY_BOUNDS.height),
+    x: quarter(good(visual?.offsetLeft) ? visual.offsetLeft : 0),
+    y: quarter(good(visual?.offsetTop) ? visual.offsetTop : 0),
+  };
+}
+
+function meaningfulResize(a, b) {
+  if (!a || !b) return false;
+  return Math.abs(a.width - b.width) >= 1 || Math.abs(a.height - b.height) >= 1 ||
+    Math.abs(a.x - b.x) >= 2 || Math.abs(a.y - b.y) >= 2;
+}
+
+function logicalStage(rect, mobile, narrowDesktop = false) {
+  if (!mobile) return { w: narrowDesktop ? 224 : DISPLAY_BOUNDS.width, h: DISPLAY_BOUNDS.height };
+  if (!extent(rect?.width) || !extent(rect?.height) || rect.width < 2 || rect.height < 2) return null;
+  const hLimit = rect.height > rect.width ? DISPLAY_BOUNDS.portraitHeight : DISPLAY_BOUNDS.height;
+  const scale = Math.min(1, DISPLAY_BOUNDS.width / rect.width, hLimit / rect.height,
+    Math.sqrt(DISPLAY_BOUNDS.pixels / (rect.width * rect.height)));
+  return {
+    w: clamp(Math.floor(rect.width * scale), 1, DISPLAY_BOUNDS.width),
+    h: clamp(Math.floor(rect.height * scale), 1, hLimit),
+  };
+}
+
+function hasClientAim(input) {
+  return good(input?.aimClientX) && good(input?.aimClientY);
+}
+
+function stageAim(input, rect, size) {
+  let x = input?.aimX, y = input?.aimY;
+  if (hasClientAim(input) && extent(rect?.width) && extent(rect?.height) && good(rect.left) && good(rect.top)) {
+    x = (input.aimClientX - rect.left) * size.w / rect.width;
+    y = (input.aimClientY - rect.top) * size.h / rect.height;
+  }
+  return good(x) && good(y)
+    ? { x: clamp(x, 0, size.w - 1), y: clamp(y, 0, size.h - 1) }
+    : null;
+}
+
+// Preserve the on-screen anchor of the player when CSS changes aspect. The
+// simulation object is only read; at planet edges the world bounds take priority.
+function resizeOrigin(origin, prior, next, focus, world) {
+  function shift(start, oldSpan, newSpan, at, boundary) {
+    const oldEnd = Math.max(0,boundary - oldSpan), newEnd = Math.max(0,boundary - newSpan);
+    // Keep a world edge pinned if there is still room for the actor. In
+    // particular, a tall view's surface must not slide up under the HUD on rotation.
+    if (start <= 0.75 && at <= newSpan * 0.88) return 0;
+    if (start >= oldEnd - 0.75 && boundary - at <= newSpan * 0.88) return newEnd;
+    const relative = clamp((at - start) / Math.max(1,oldSpan), 0.12, 0.88);
+    return clamp(at - relative * newSpan, 0, newEnd);
+  }
+  return {
+    x: shift(origin.x, prior.w, next.w, focus.x, world.width),
+    y: shift(origin.y, prior.h, next.h, focus.y, world.height),
+  };
+}
+
+function localPhysics(camera, player, world, mobile) {
+  const k = DISPLAY_BOUNDS;
+  const w = Math.min(k.physicsWidth, world.width, Math.max(mobile ? k.localPhysicsWidth : 1, camera.w + k.margin * 2));
+  const h = Math.min(k.physicsHeight, world.height, Math.max(mobile ? k.localPhysicsHeight : 1, camera.h + k.margin * 2));
+  const cx = mobile ? player.x + player.w / 2 : camera.x + camera.w / 2;
+  const cy = mobile ? player.y + player.h / 2 : camera.y + camera.h / 2;
+  return {
+    x: clamp(Math.floor(cx - w / 2), 0, Math.max(0,world.width - w)),
+    y: clamp(Math.floor(cy - h / 2), 0, Math.max(0,world.height - h)), w, h,
+  };
+}
+
+return { DISPLAY_BOUNDS, screenViewport, meaningfulResize, logicalStage, hasClientAim, stageAim, resizeOrigin, localPhysics };
+})();
+modules["input-buffer"] = (() => {
+// A pointer release may precede the next fixed simulation step. Latch short
+// intentional input, but cancel exactly the owner of an interrupted gesture.
+const validId = id => typeof id === 'number' && Number.isFinite(id);
+
+class InputBuffer {
+  constructor() {
+    this.jumpOwners = new Set();
+    this.clear();
+  }
+
+  clear() {
+    this.drill = null;
+    this.jumpOwners.clear();
+    this.unownedJump = false;
+    this.pulse = false;
+  }
+
+  cancel(pointerId) {
+    if (!validId(pointerId)) return;
+    this.jumpOwners.delete(pointerId);
+    if (this.drill?.drillPointerId === pointerId) this.drill = null;
+  }
+
+  capture(input) {
+    if (input.drill) this.drill = {
+      drill: true, drillClear: !!input.drillClear, aimDown: input.aimDown,
+      aimX: input.aimX, aimY: input.aimY, aimClientX: input.aimClientX, aimClientY: input.aimClientY,
+      drillPointerId: input.drillPointerId,
+    };
+    if (input.jumpPressed) {
+      const owners = Array.isArray(input.jumpPointerIds) ? input.jumpPointerIds.filter(validId) : [];
+      for (const id of owners) this.jumpOwners.add(id);
+      if (input.jumpKeyboardPressed || owners.length === 0) this.unownedJump = true;
+    }
+    if (input.pulsePressed) this.pulse = true;
+  }
+
+  take(input) {
+    const source = !input.drill && this.drill ? { ...input, ...this.drill } : input;
+    const step = {
+      source, jumpPressed: this.unownedJump || this.jumpOwners.size > 0,
+      pulsePressed: this.pulse,
+    };
+    this.clear();
+    return step;
+  }
+}
+
+return { InputBuffer };
+})();
 modules["main"] = (() => {
 const { World, HARDNESS, MATERIAL_NAME } = modules["world"];
 const { Engine } = modules["engine"];
@@ -5913,11 +6479,13 @@ const { createUI } = modules["ui"];
 const { createInvestigationUI } = modules["investigation-ui"];
 const { validateInvestigation } = modules["investigation"];
 const { SAVE_KEY, LEGACY_BACKUP_KEY, HOME_SITE, decodeSave, encodeSave } = modules["save"];
+const { screenViewport, meaningfulResize, logicalStage, hasClientAim, stageAim, resizeOrigin, localPhysics } = modules["viewport"];
+const { InputBuffer } = modules["input-buffer"];
 const STEP = 1 / 60;
 const MAX_STEPS = 5;
+const MOBILE_DRAW_INTERVAL = 1000 / 60 - 0.65;
 const RECALL_DELAYS = [2.8, 1.4, 0.7, 0.4];
 const SHOP_ACTIONS = new Set(['sell-all', 'buy', 'buy-company', 'next-mine']);
-const EDGE_KEYS = ['jumpPressed', 'pulsePressed'];
 
 const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
 const numeric = v => typeof v === 'number' && Number.isFinite(v);
@@ -5963,19 +6531,18 @@ function boot() {
   let tripDepth = 0;
   let appliedGates = new Set();
   let lastDrillHint = -120;
-  let pointer = {};
-  let queuedDrill = null;
+  let pointer = null;
+  const fixedInput = new InputBuffer();
   let visualFrame = 0;
   let simTick = 0;
   let accum = 0;
   let lastNow = 0;
   let lastHud = -1000;
+  let lastPaint = -Infinity;
   let hudDirty = true;
   let sceneError = false;
   let camX = 0, camY = 0;
-  const edges = { jumpPressed: false, pulsePressed: false };
-
-  const ui = createUI({ onAction });
+  const ui = createUI({ onAction, onInputCancel: id => fixedInput.cancel(id) });
   const investigation = createInvestigationUI({ onComplete: completeInvestigation });
   const canvas = ui.canvas;
   if (!canvas || typeof canvas.getContext !== 'function') throw Error('Canvas unavailable');
@@ -5984,22 +6551,77 @@ function boot() {
   ctx.imageSmoothingEnabled = false;
   const camera = { x: 0, y: 0, w: canvas.width, h: canvas.height };
   const effects = { reducedMotion: false, frame: 0 };
-  const portrait = window.matchMedia('(max-width: 600px) and (orientation: portrait)');
+  const shell = canvas.closest('#game-shell');
+  const touchHint = (desktop, touch) => shell?.classList.contains('touch-ui') ? touch : desktop;
+  const rootStyle = document.documentElement.style;
+  const narrowDesktop = window.matchMedia('(max-width: 600px) and (orientation: portrait)');
+  const markStage = () => { stageNeedsResize = true; };
+  const markViewport = () => { viewportNeedsSync = stageNeedsResize = true; };
+  let sceneMobile = false;
+  let stageNeedsResize = true, viewportNeedsSync = true;
+  let viewportWritten = null, viewportAtInput = null, stageAtInput = null, sampledRect = null;
 
   function adaptStage() {
-    const width = portrait.matches ? 224 : 384;
-    if (camera.w !== width || camera.h !== 216) {
-      canvas.width = camera.w = width;
-      canvas.height = camera.h = 216;
-      ctx.imageSmoothingEnabled = false;
-      if (engine) followCamera(true);
-      hudDirty = true;
+    const mobile = !!shell?.matches('.touch-ui[data-screen="game"]');
+    const modeChanged = mobile !== sceneMobile;
+    sceneMobile = mobile;
+    if (modeChanged) stageNeedsResize = true;
+    let resetHeld = false;
+    if (viewportNeedsSync) {
+      viewportNeedsSync = false;
+      const sizes = screenViewport(window.visualViewport, window.innerWidth, window.innerHeight);
+      for (const [key, cssName] of [
+        ['width', '--game-vw'], ['height', '--game-vh'], ['x', '--game-vx'], ['y', '--game-vy'],
+      ]) {
+        if (viewportWritten?.[key] !== sizes[key]) rootStyle.setProperty(cssName, sizes[key] + 'px');
+      }
+      viewportWritten = sizes;
+      resetHeld = meaningfulResize(viewportAtInput, sizes);
+      if (!viewportAtInput || resetHeld) viewportAtInput = sizes;
     }
+    if (!stageNeedsResize) return false;
+    stageNeedsResize = false;
+    const rect = sampledRect = canvas.getBoundingClientRect();
+    const size = logicalStage(rect, sceneMobile, narrowDesktop.matches);
+    if (size) {
+      const snapshot = { width: rect.width, height: rect.height, x: rect.left, y: rect.top };
+      const changedStage = meaningfulResize(stageAtInput, snapshot);
+      if (!stageAtInput || changedStage) stageAtInput = snapshot;
+      resetHeld ||= changedStage || modeChanged;
+    }
+    if (resetHeld && screen === 'game' && (sceneMobile || modeChanged)) clearInput();
+    if (!size || camera.w === size.w && camera.h === size.h) return false;
+    const p = engine?.player;
+    const origin = p && world && resizeOrigin({ x: camX, y: camY }, camera, size,
+      { x: p.x + p.w / 2, y: p.y + p.h / 2 }, world);
+    if (canvas.width !== size.w) canvas.width = size.w;
+    if (canvas.height !== size.h) canvas.height = size.h;
+    camera.w = size.w;
+    camera.h = size.h;
+    ctx.imageSmoothingEnabled = false;
+    if (origin) {
+      camX = origin.x;
+      camY = origin.y;
+      camera.x = Math.round(camX);
+      camera.y = Math.round(camY);
+    }
+    hudDirty = true;
+    return true;
   }
 
+  // Resize callbacks never touch the simulation. The next animation frame
+  // reads the CSS box after UI has selected the actual touch game layout.
+  window.addEventListener('resize', markViewport, { passive: true });
+  window.addEventListener('orientationchange', markViewport, { passive: true });
+  window.screen?.orientation?.addEventListener?.('change', markViewport);
+  window.visualViewport?.addEventListener?.('resize', markViewport, { passive: true });
+  window.visualViewport?.addEventListener?.('scroll', markViewport, { passive: true });
+  document.addEventListener('fullscreenchange', markViewport);
+  if (typeof narrowDesktop.addEventListener === 'function') narrowDesktop.addEventListener('change', markStage);
+  else narrowDesktop.addListener?.(markStage);
+  const stageObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(markStage) : null;
+  stageObserver?.observe(canvas);
   adaptStage();
-  if (typeof portrait.addEventListener === 'function') portrait.addEventListener('change', adaptStage);
-  else portrait.addListener?.(adaptStage);
 
   function sound(name) {
     if (!muted) {
@@ -6027,9 +6649,9 @@ function boot() {
   }
 
   function clearInput() {
-    for (const key of EDGE_KEYS) edges[key] = false;
     ui.clearInput?.();
-    queuedDrill = null;
+    pointer = null;
+    fixedInput.clear();
     accum = 0;
   }
 
@@ -6162,7 +6784,8 @@ function boot() {
 
   function travel(id) {
     if (!canTravelHere()) {
-      notify('Пересадка у подъёмника. R — вернуться с грузом.');
+      notify(touchHint('Пересадка у подъёмника. R — вернуться с грузом.',
+        'Пересадка у подъёмника. Вернись кнопкой «Маяк».'));
       return;
     }
     if (id === siteId()) return;
@@ -6252,7 +6875,8 @@ function boot() {
       if (handleStoryInteraction()) return;
     }
     if (!nearShop()) {
-      notify('Мастерская у подъёмника. R — маяк, M — атлас.');
+      notify(touchHint('Мастерская у подъёмника. R — маяк, M — атлас.',
+        'Мастерская у подъёмника. Туда вернёт «Маяк».'));
       return;
     }
     shopOpen = true;
@@ -6267,7 +6891,7 @@ function boot() {
   function recall() {
     if (frozen() || recallRemaining > 0) return;
     if (nearShop()) {
-      notify('Ты уже у мастерской. E — открыть.');
+      notify(touchHint('Ты уже у мастерской. E — открыть.', 'Нажми «Мастерская».'));
       return;
     }
     const level = clamp(Math.floor(stats.recallLevel || 0), 0, RECALL_DELAYS.length - 1);
@@ -6301,8 +6925,10 @@ function boot() {
       sound('start');
       arrive();
       if (!view.flashback && !finale()) {
-        if (oldSnapshot) notify('Старый прогресс сохранён. Новое расследование открывается в журнале.', 5);
-        else notify('E — говорить и осматривать. M — атлас, J — журнал.');
+        if (oldSnapshot) notify(touchHint('Старый прогресс сохранён. Новое расследование открывается в журнале.',
+          'Прогресс сохранён. Расследование в журнале.'), 5);
+        else notify(touchHint('E — говорить и осматривать. M — атлас, J — журнал.',
+          'Стик: ход. Вниз + «Бур»: копать под собой.'));
       }
       saveNow();
       hudDirty = true;
@@ -6412,16 +7038,15 @@ function boot() {
     }
   }
 
-  function step(input) {
+  function step(input, aim, pressed) {
     simTick++;
     const eventInput = {
       ...input,
-      jumpPressed: edges.jumpPressed,
-      pulsePressed: edges.pulsePressed,
-      aimX: numeric(input.aimX) ? input.aimX + camera.x : null,
-      aimY: numeric(input.aimY) ? input.aimY + camera.y : null,
+      jumpPressed: pressed.jumpPressed,
+      pulsePressed: pressed.pulsePressed,
+      aimX: aim ? aim.x + camera.x : null,
+      aimY: aim ? aim.y + camera.y : null,
     };
-    for (const key of EDGE_KEYS) edges[key] = false;
     if (eventInput.pulsePressed && !stats.pulseLevel) notify('Импульс можно купить в мастерской.');
     const events = engine.step(STEP, eventInput, { ...stats, bagFree: Math.max(0, view.bagCapacity - view.bagUsed) }) ?? [];
     for (const event of events) handleEvent(event);
@@ -6429,7 +7054,8 @@ function boot() {
     if (eventInput.drill && target?.blocked && simTick - lastDrillHint >= 120 && !frozen()) {
       const hardness = HARDNESS[target.material];
       const label = MATERIAL_NAME[target.material] ?? 'Порода';
-      const hint = target.reason === 'bag' ? 'Рюкзак полон. R — вернуться с рудой.'
+      const hint = target.reason === 'bag'
+        ? touchHint('Рюкзак полон. R — вернуться с рудой.', 'Рюкзак полон. «Маяк» вернёт с рудой.')
         : hardness > stats.drillPower && Number.isFinite(hardness)
           ? label + ': нужен бур с мощностью ' + hardness + '.'
           : hardness === Infinity ? 'Граница шахты. Здесь бур не пройдёт.' : '';
@@ -6452,7 +7078,7 @@ function boot() {
     }
     // Liquids and loose material move at 30 Hz; collisions and controls run at 60 Hz.
     if (simTick % 2 === 0) {
-      const physics = world.step({ x: camera.x - 14, y: camera.y - 14, w: camera.w + 28, h: camera.h + 28 });
+      const physics = world.step(localPhysics(camera, engine.player, world, sceneMobile));
       if (Array.isArray(physics)) for (const event of physics) handleEvent(event);
     }
     if (simTick % 480 === 0) scheduleSave();
@@ -6472,7 +7098,7 @@ function boot() {
       pulseRemaining: engine.pulseRemaining ?? 0, pulseDuration: engine.pulseDuration ?? stats.pulseCooldown,
       extraction: engine.extraction ?? null, drillTarget: engine.drillTarget ?? null,
       recallRemaining, recallDuration,
-      aimScreenX: pointer.aimX ?? null, aimScreenY: pointer.aimY ?? null,
+      aimScreenX: pointer?.x ?? null, aimScreenY: pointer?.y ?? null,
       notice: storageFailed ? 'Прогресс не сохраняется в этом браузере.' : '',
     };
   }
@@ -6501,30 +7127,34 @@ function boot() {
       const dt = lastNow ? Math.min(0.12, Math.max(0, (now - lastNow) / 1000)) : STEP;
       lastNow = now;
       visualFrame = Math.floor(now * 0.06);
+      sampledRect = null;
+      const resized = adaptStage();
       const input = ui.readInput?.() ?? {};
-      pointer = input;
+      const rect = hasClientAim(input) || hasClientAim(fixedInput.drill)
+        ? sampledRect ?? canvas.getBoundingClientRect() : null;
+      const aim = stageAim(input, rect, camera);
+      pointer = aim;
       if (input.interactPressed) interact();
       if (input.recallPressed) recall();
       if (frozen()) {
         accum = 0;
-        queuedDrill = null;
-        for (const key of EDGE_KEYS) edges[key] = false;
+        fixedInput.clear();
       } else {
-        if (input.drill) queuedDrill = {
-          drill: true, drillClear: !!input.drillClear,
-          aimX: input.aimX, aimY: input.aimY, aimDown: input.aimDown,
-        };
-        for (const key of EDGE_KEYS) if (input[key]) edges[key] = true;
+        fixedInput.capture(input);
         accum = Math.min(accum + dt, STEP * MAX_STEPS);
         let remaining = MAX_STEPS;
         while (accum >= STEP - 0.000001 && remaining-- > 0 && !frozen()) {
           accum = Math.max(0, accum - STEP);
-          const stepInput = !input.drill && queuedDrill ? { ...input, ...queuedDrill } : input;
-          queuedDrill = null;
-          step(stepInput);
+          const pressed = fixedInput.take(input);
+          const stepInput = pressed.source;
+          step(stepInput, stepInput === input ? aim : stageAim(stepInput, rect, camera), pressed);
         }
       }
-      render(now, dt);
+      if (!sceneMobile || resized || now - lastPaint >= MOBILE_DRAW_INTERVAL) {
+        const drawDt = Number.isFinite(lastPaint) ? Math.min(0.12, Math.max(0, (now - lastPaint) / 1000)) : dt;
+        render(now, drawDt);
+        lastPaint = now;
+      }
       requestAnimationFrame(frame);
     } catch (error) {
       sceneError = true;

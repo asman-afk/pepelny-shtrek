@@ -7,7 +7,7 @@
   <meta name="description" content="Подземный рогалик: одиннадцать районов пепельной планеты, добыча руды и дело пропавшей смены.">
   <title>Пепельный штрек · Планета пепла</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiIgc2hhcGUtcmVuZGVyaW5nPSJjcmlzcEVkZ2VzIj4KICA8cGF0aCBmaWxsPSIjMjMxYTIzIiBkPSJNMCA0aDRWMGgyNHY0aDR2MjRoLTR2NEg0di00SDBaIi8+CiAgPHBhdGggZmlsbD0iIzQzMzAzYSIgZD0iTTQgMmgyNHYySDR6bS0yIDJoMnYyNEgyem0yNiAwaDJ2MjRoLTJ6TTQgMjhoMjR2Mkg0eiIvPgogIDxwYXRoIGZpbGw9IiNmZmIwNjAiIGQ9Ik04IDEyaDRWOGgyVjZoNHYyaDJ2NGg0djEyaC0zdjJIMTF2LTJIOFptNiAwaDR2LTJoLTRaIi8+CiAgPHBhdGggZmlsbD0iIzhjNTI0OSIgZD0iTTEwIDE0aDEydjhIMTB6Ii8+CiAgPHBhdGggZmlsbD0iI2ZmZGViMCIgZD0iTTE1IDEzaDN2NWgydjRoLTd2LTRoMnoiLz4KICA8cGF0aCBmaWxsPSIjZmZjMjdjIiBkPSJNMTIgMjRoOHYyaC04eiIvPgo8L3N2Zz4K">
-  <link rel="stylesheet" href="./style.css?v=7677b08dd">
+  <link rel="stylesheet" href="./style.css?v=e780d3db2">
 </head>
 <body>
   <main id="game-shell" data-screen="title">
@@ -77,17 +77,21 @@
       </div>
 
       <section id="touch-pad" class="touch-pad" aria-label="Сенсорное управление" hidden>
-        <div class="touch-motion" role="group" aria-label="Движение">
-          <button class="touch-key" type="button" data-control="left" aria-label="Влево"><b aria-hidden="true">←</b></button>
-          <button class="touch-key" type="button" data-control="down" aria-label="Целиться вниз"><b aria-hidden="true">↓</b></button>
-          <button class="touch-key" type="button" data-control="right" aria-label="Вправо"><b aria-hidden="true">→</b></button>
+        <div id="touch-joystick" class="touch-joystick" data-touch-stick role="group" aria-label="Джойстик: ход и прицеливание">
+          <svg class="joystick-guide" viewBox="0 0 100 100" aria-hidden="true">
+            <circle cx="50" cy="50" r="37" fill="none" stroke="currentColor" stroke-dasharray="1.5 4"/>
+            <path d="m44 18 6-4 6 4m-12 64 6 4 6-4M18 44l-4 6 4 6m64-12 4 6-4 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span id="joystick-thumb" class="joystick-thumb" data-touch-knob aria-hidden="true"><i></i></span>
         </div>
-        <div class="touch-tools" role="group" aria-label="Действия">
-          <button class="touch-key tool-key touch-pulse" type="button" data-control="pulse" aria-label="Импульс"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M0 9h4l2-5 3 9 2-4h5" fill="none" stroke="currentColor" stroke-width="1.7"/></svg><small>Импульс</small></button>
-          <button class="touch-key tool-key touch-recall" type="button" data-control="recall" aria-label="Маяк: домой"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 5h8M6 8h4M8 9v5M4 14h8M2 4l-1-2m13 2 1-2M8 3V0" stroke="currentColor" stroke-width="1.5" fill="none"/></svg><small id="touch-recall-label">Маяк</small></button>
+        <div class="touch-tools" role="group" aria-label="Движение и бурение">
+          <button class="touch-key tool-key touch-break" type="button" data-control="clear" aria-label="Пробой: быстро бурить породу, не трогая руду"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 3l5 5-5 5M7 3l5 5-5 5M12 4l3 4-3 4" stroke="currentColor" fill="none" stroke-width="1.7"/></svg><small>Пробой</small></button>
           <button class="touch-key tool-key touch-jump" type="button" data-control="jump" aria-label="Прыгнуть"><b aria-hidden="true">↑</b><small>Прыжок</small></button>
           <button class="touch-key tool-key touch-drill" type="button" data-control="drill" aria-label="Бурить"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 6h6v4H2zM8 4l7 4-7 4z" fill="currentColor"/><path d="M3 8v6h3v-3" stroke="currentColor" fill="none" stroke-width="2"/></svg><small>Бур</small></button>
-          <button class="touch-key tool-key touch-break" type="button" data-control="clear" aria-label="Пробой: быстро бурить породу, не трогая руду"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 3l5 5-5 5M7 3l5 5-5 5M12 4l3 4-3 4" stroke="currentColor" fill="none" stroke-width="1.7"/></svg><small>Пробой</small></button>
+        </div>
+        <div class="touch-utilities" role="group" aria-label="Импульс и маяк">
+          <button class="touch-key tool-key touch-pulse" type="button" data-control="pulse" aria-label="Импульс"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M0 9h4l2-5 3 9 2-4h5" fill="none" stroke="currentColor" stroke-width="1.7"/></svg><small id="touch-pulse-label">Импульс</small></button>
+          <button class="touch-key tool-key touch-recall" type="button" data-control="recall" aria-label="Маяк: домой"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 5h8M6 8h4M8 9v5M4 14h8M2 4l-1-2m13 2 1-2M8 3V0" stroke="currentColor" stroke-width="1.5" fill="none"/></svg><small id="touch-recall-label">Маяк</small></button>
         </div>
       </section>
     </div>
@@ -219,12 +223,12 @@
           <div><dt><kbd>M</kbd> <kbd>J</kbd></dt><dd>Атлас планеты и журнал улик</dd></div>
           <div><dt><kbd>Esc</kbd></dt><dd>Пауза</dd></div>
         </dl>
-        <p class="help-touch">На телефоне двигайся кнопками под шахтой. Удерживай «Бур» для добычи или «Пробой» для быстрой расчистки. Коснись породы, чтобы выбрать направление. Мастерская и сюжетные точки открываются кнопкой на игровом поле. Атлас и журнал доступны в верхней панели.</p>
+        <p id="touch-hint" class="help-touch">На телефоне веди джойстик слева, чтобы двигаться и задавать направление. Справа удерживай «Бур» для добычи или «Пробой» для расчистки без сбора руды. Отдельные кнопки включают импульс и маяк. Мастерская и сюжетные точки открываются кнопкой на поле; атлас и журнал находятся сверху.</p>
         <div class="dialog-actions"><button type="button" class="button primary" data-local="close">Понятно</button></div>
       </section>
     </section>
   </div>
 
-  <script defer src="./game.js?v=323a3c93e"></script>
+  <script defer src="./game.js?v=34d821dae"></script>
 </body>
 </html>
