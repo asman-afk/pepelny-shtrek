@@ -7,7 +7,9 @@
   <meta name="description" content="Подземный рогалик: одиннадцать районов пепельной планеты, добыча руды и дело пропавшей смены.">
   <title>Пепельный штрек · Планета пепла</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiIgc2hhcGUtcmVuZGVyaW5nPSJjcmlzcEVkZ2VzIj4KICA8cGF0aCBmaWxsPSIjMjMxYTIzIiBkPSJNMCA0aDRWMGgyNHY0aDR2MjRoLTR2NEg0di00SDBaIi8+CiAgPHBhdGggZmlsbD0iIzQzMzAzYSIgZD0iTTQgMmgyNHYySDR6bS0yIDJoMnYyNEgyem0yNiAwaDJ2MjRoLTJ6TTQgMjhoMjR2Mkg0eiIvPgogIDxwYXRoIGZpbGw9IiNmZmIwNjAiIGQ9Ik04IDEyaDRWOGgyVjZoNHYyaDJ2NGg0djEyaC0zdjJIMTF2LTJIOFptNiAwaDR2LTJoLTRaIi8+CiAgPHBhdGggZmlsbD0iIzhjNTI0OSIgZD0iTTEwIDE0aDEydjhIMTB6Ii8+CiAgPHBhdGggZmlsbD0iI2ZmZGViMCIgZD0iTTE1IDEzaDN2NWgydjRoLTd2LTRoMnoiLz4KICA8cGF0aCBmaWxsPSIjZmZjMjdjIiBkPSJNMTIgMjRoOHYyaC04eiIvPgo8L3N2Zz4K">
-  <link rel="stylesheet" href="./style.css?v=e780d3db2">
+  <link rel="stylesheet" href="./style.css?v=15b84120d">
+
+
 </head>
 <body>
   <main id="game-shell" data-screen="title">
@@ -32,6 +34,12 @@
             <path d="M3 7h3l4-3v10l-4-3H3z" fill="currentColor"/>
             <path class="sound-waves" d="M12.5 6a4 4 0 0 1 0 6m2-8a7 7 0 0 1 0 10" fill="none" stroke="currentColor" stroke-width="1.3"/>
             <path class="sound-off" d="m12 7 4 4m0-4-4 4" fill="none" stroke="currentColor" stroke-width="1.3"/>
+          </svg>
+        </button>
+        <button type="button" id="fullscreen-button" class="icon-button mast-fullscreen" data-local="fullscreen" aria-label="На весь экран" title="На весь экран" aria-pressed="false" hidden>
+          <svg viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path class="fullscreen-enter" d="M7 3H3v4m8-4h4v4M3 11v4h4m8-4v4h-4"/>
+            <path class="fullscreen-exit" d="M3 7h4V3m8 4h-4V3M7 15v-4H3m8 4v-4h4"/>
           </svg>
         </button>
         <button type="button" id="pause-button" class="icon-button" data-action="togglePause" aria-label="Пауза" title="Пауза (Esc)" hidden>
@@ -229,6 +237,6 @@
     </section>
   </div>
 
-  <script defer src="./game.js?v=34d821dae"></script>
+  <script defer src="./game.js?v=bca937622"></script>
 </body>
 </html>

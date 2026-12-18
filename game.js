@@ -5007,7 +5007,7 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
     'new-mine-row', 'new-mine-title', 'new-mine-note', 'new-mine-button', 'pause-sound', 'reset-button',
     'flashback-text', 'flashback-lines', 'finale-earned', 'objective-line', 'objective-stamp', 'objective-text',
     'recall-label', 'touch-recall-label', 'touch-pulse-label', 'touch-joystick', 'joystick-thumb', 'touch-hint',
-    'atlas-button', 'journal-button', 'interaction-label',
+    'atlas-button', 'journal-button', 'fullscreen-button', 'interaction-label',
     'atlas-size', 'atlas-count', 'atlas-zones', 'atlas-pins', 'atlas-edge', 'atlas-list',
     'site-state', 'site-title', 'site-position', 'site-detail', 'travel-button', 'company-progress',
     'journal-count', 'journal-chapter', 'journal-summary', 'journal-progress', 'journal-objectives',
@@ -5029,12 +5029,17 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
   const allowedPad = new Set(['left','right','down','jump','drill','clear','pulse','recall']);
   const audio = audioRack();
   const coarse = window.matchMedia('(pointer: coarse)');
+  const fine = window.matchMedia('(pointer: fine)');
   const noHover = window.matchMedia('(hover: none)');
   const reduce = window.matchMedia('(prefers-reduced-motion: reduce)');
   const prefersTouch = () => Boolean(coarse.matches || (noHover.matches && navigator.maxTouchPoints > 0));
   let usedTouch = false;
   let touch = prefersTouch();
   let pendingDrill = false, pendingClear = false;
+  let desktopShift = false;
+  let nativeWasActive = document.fullscreenElement === document.documentElement;
+  let nativePending = false, nativeExitedUntil = 0, nativeNoticeUntil = 0;
+  let nativeNoticeText = '';
   let pointerAim = null;
   let pointerDrag = null;
   let touchInput = null;
@@ -5085,12 +5090,13 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
     for (const key of keys.values()) if (key === control) return true;
     return Boolean(touchInput?.pressed(control));
   };
+  const drillClearMode = () => pressed('clear-mode') || (!touch && desktopShift);
   const enterControl = (control) => {
     if (!gameLive()) return;
     if (edgeNames[control]) edges[edgeNames[control]] = true;
     if (control === 'drill' || control === 'clear') {
       pendingDrill = true;
-      pendingClear = control === 'clear' || pressed('clear-mode');
+      pendingClear = control === 'clear' || drillClearMode();
     }
   };
   function rememberTap(control, event, aim = null, moduleOwns = false) {
@@ -5102,7 +5108,7 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
     }
     if (control === 'jump' || control === 'drill' || control === 'clear') {
       pointerTaps.set(id,{
-        control, clear: control === 'clear' || pressed('clear-mode'),
+        control, clear: control === 'clear' || drillClearMode() || (!touch && event.shiftKey === true),
         aim, touch: event.pointerType === 'touch', released: false, moduleOwns
       });
     }
@@ -5117,7 +5123,7 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
     // The module releases its own pointer owners and recenters the stick.
     touchInput?.reset();
     for (const k of Object.keys(edges)) edges[k] = false;
-    pendingDrill = pendingClear = false;
+    pendingDrill = pendingClear = desktopShift = false;
     pointerAim = lastAim = touchSample = null;
     if (pointerDrag) {
       const i = pointerDrag.id;
@@ -5170,7 +5176,7 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
     const aim=touchAim ?? pointerDrag?.aim ?? tapAim ?? pointerAim;
     const jump=pressed('jump');
     const drill=pressed('drill') || pressed('clear') || Boolean(touchAim || pointerDrag || pendingDrill || tapDrillId!=null);
-    const drillClear=drill && (pressed('clear-mode') || pressed('clear') || pendingClear || tapClear);
+    const drillClear=drill && (drillClearMode() || pressed('clear') || pendingClear || tapClear);
     const drillPointerId=drill ? (touchAim ? touchAimId : pointerDrag?.id ?? tapAimId ??
       (drillClear ? heldClearId : null) ?? heldDrillId ?? tapDrillId) : null;
     const value={
@@ -5218,6 +5224,7 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
   // The touch adapter owns touch pointer IDs on the scene. Keep keyboard, mouse and pen independent.
   canvas.addEventListener('pointermove', (event) => {
     if (event.pointerType === 'touch' || !gameLive()) return;
+    desktopShift = event.shiftKey === true;
     const aim=stagePoint(event);
     if (pointerDrag?.id === event.pointerId) {
       pointerDrag.aim=aim;
@@ -5231,6 +5238,7 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
   });
   canvas.addEventListener('pointerdown', (event) => {
     if (event.pointerType === 'touch' || !gameLive() || pointerDrag || event.button !== 0) return;
+    desktopShift = event.shiftKey === true;
     const aim=stagePoint(event);
     pointerDrag={id:event.pointerId,aim};
     pointerAim=aim;
@@ -5264,23 +5272,84 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
         shell.classList.add('touch-ui');
         hide(els['touch-pad'],false);
         hide(els['keyboard-strip'],true);
+        syncNativeButton();
       }
     }
     audio.unlock(event);
   }, true);
   document.addEventListener('keydown', audio.unlock, true);
-  const syncModality=()=>{touch=usedTouch || prefersTouch();};
+  const syncModality = () => {
+    touch = usedTouch || prefersTouch();
+    syncNativeButton();
+  };
   coarse.addEventListener?.('change', syncModality);
   noHover.addEventListener?.('change', syncModality);
+  fine.addEventListener?.('change', syncModality);
 
-  const modalFocusable = () => Array.from(dialog.querySelectorAll('button:not(:disabled), a[href], summary, [tabindex="0"]'))
-    .filter((node) => !node.closest('[hidden],[inert]') && node.getClientRects().length);
+  const canFocus = (node) => node && typeof node.focus === 'function' && node.isConnected &&
+    !node.matches(':disabled') && !node.closest('[hidden],[inert]') && node.getClientRects().length &&
+    getComputedStyle(node).visibility === 'visible';
+  const modalFocusable = () => Array.from(dialog.querySelectorAll(
+    'button, a[href], summary, input, select, textarea, [tabindex]'
+  )).filter((node) => node.tabIndex >= 0 && canFocus(node));
   const queueFocus = (node) => {
     cancelAnimationFrame(requestFocus);
     requestFocus = requestAnimationFrame(() => {
-      if (node && !node.closest('[hidden], [inert]')) node.focus({ preventScroll: true });
+      if (canFocus(node)) node.focus({ preventScroll: true });
     });
   };
+
+  const nativeRoot = document.documentElement;
+  const ownFullscreen = () => document.fullscreenElement === nativeRoot;
+  const canNative = () => !touch && fine.matches && document.fullscreenEnabled !== false &&
+    typeof nativeRoot.requestFullscreen === 'function' && typeof document.exitFullscreen === 'function';
+  function syncNativeButton() {
+    const active = ownFullscreen();
+    const button = els['fullscreen-button'];
+    shell.classList.toggle('native-fullscreen', active);
+    hide(button, current.screen !== 'game' || !canNative());
+    disabled(button, nativePending);
+    setAttr(button, 'aria-pressed', active);
+    const label = active ? 'Выйти из полноэкранного режима' : 'На весь экран';
+    setAttr(button, 'title', label);
+    setAttr(button, 'aria-label', label);
+  }
+
+  async function runNativeCommand(exiting) {
+    nativePending = true;
+    nativeNoticeUntil = 0;
+    syncNativeButton();
+    try {
+      if (exiting) await document.exitFullscreen();
+      // Enter only from the trusted button activation; no await has yielded.
+      else await nativeRoot.requestFullscreen();
+    } catch {
+      if (!touch && current.screen === 'game') {
+        nativeNoticeText = exiting ? 'Не удалось выйти из полноэкранного режима.' : 'Браузер не разрешил полноэкранный режим.';
+        nativeNoticeUntil = performance.now() + 3800;
+      }
+    } finally {
+      nativePending = false;
+      syncNativeButton();
+    }
+  }
+
+  function toggleNativeFullscreen(event, button) {
+    if (!event.isTrusted || event.pointerType === 'touch' || button !== els['fullscreen-button'] ||
+        button.hidden || nativePending || !gameLive() || !canNative()) return;
+    void runNativeCommand(ownFullscreen());
+  }
+
+  document.addEventListener('fullscreenchange', () => {
+    const active = ownFullscreen();
+    if (nativeWasActive && !active) nativeExitedUntil = performance.now() + 220;
+    if (active !== nativeWasActive) {
+      clearInput();
+      if (!mode && !localMode && current.screen === 'game' && !shell.inert && !current.investigationOpen) queueFocus(canvas);
+    }
+    nativeWasActive = active;
+    syncNativeButton();
+  });
   const closeView = () => {
     if (localMode) {
       localMode = '';
@@ -5300,9 +5369,27 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
     if (event.key === ' ') return 'Space';
     return event.key?.length === 1 ? 'Key' + event.key.toUpperCase() : event.key;
   };
+  // Window capture runs before the document-capture investigation dialog.
+  // The OS can intercept Escape before we see it, or deliver a DOM key first.
   window.addEventListener('keydown', (event) => {
-    if (event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return;
+    if (keyCode(event) !== 'Escape') return;
+    if (document.fullscreenElement || nativeWasActive || nativePending) {
+      event.stopImmediatePropagation();
+      if (ownFullscreen() && event.isTrusted && !event.repeat && !nativePending) {
+        event.preventDefault();
+        void runNativeCommand(true);
+      }
+    } else if (performance.now() < nativeExitedUntil) {
+      nativeExitedUntil = 0;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  }, true);
+  window.addEventListener('keydown', (event) => {
+    if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return;
     const code = keyCode(event);
+    if (shell.inert && !mode && !localMode) return;
+    desktopShift = event.shiftKey === true;
     if (mode && code === 'Tab') {
       const focusable = modalFocusable();
       const i = focusable.indexOf(document.activeElement);
@@ -5320,6 +5407,7 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
       else action('togglePause');
       return;
     }
+    if (event.target?.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
     if ((code === 'KeyM' || code === 'KeyJ') && current.screen === 'game' &&
         (!mode || ['pause', 'atlas', 'journal'].includes(mode))) {
       event.preventDefault();
@@ -5335,14 +5423,17 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
       return;
     }
     const control = INPUT_KEYS[code];
-    if (!gameLive() || !control || event.target?.closest?.('input, textarea, select, [contenteditable]')) return;
+    if (!gameLive() || !control) return;
     if (code === 'Space' && event.target?.closest?.('button, a, summary')) return;
     event.preventDefault();
     if (event.repeat || keys.has(code)) return;
     keys.set(code, control);
     enterControl(control);
   });
-  window.addEventListener('keyup', (event) => { keys.delete(keyCode(event)); });
+  window.addEventListener('keyup', (event) => {
+    desktopShift = event.shiftKey === true;
+    keys.delete(keyCode(event));
+  });
 
   function viewFor(state) {
     if (localMode) return localMode;
@@ -5363,7 +5454,7 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
     hide(els['dialog-layer'], !next);
     for (const panel of panels) hide(panel, panel.dataset.panel !== next);
     if (!next) {
-      if (restoreFocus && restoreFocus !== document.body && !restoreFocus.closest('[hidden], [inert]')) queueFocus(restoreFocus);
+      if (restoreFocus !== document.body && canFocus(restoreFocus)) queueFocus(restoreFocus);
       else queueFocus(current.screen === 'game' ? canvas : byId('start-button'));
       restoreFocus = null;
       return;
@@ -5381,7 +5472,9 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
     const node = event.target.closest?.('button');
     if (!node || node.disabled || node.closest('[hidden],[inert]') || (mode && !dialog.contains(node))) return;
     const next = node.dataset.local;
-    if (['help', 'reset', 'atlas', 'journal'].includes(next)) {
+    if (next === 'fullscreen') {
+      toggleNativeFullscreen(event, node);
+    } else if (['help', 'reset', 'atlas', 'journal'].includes(next)) {
       showLocal(next);
     } else if (node.dataset.atlasSite && localMode === 'atlas') {
       selectedSite = node.dataset.atlasSite;
@@ -5753,6 +5846,7 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
     const endless = natural(c.endlessLevel);
     if (shell.dataset.screen !== (game ? 'game' : 'title')) shell.dataset.screen = game ? 'game' : 'title';
     shell.classList.toggle('touch-ui', touch);
+    syncNativeButton();
     hide(els['title-screen'], game);
     hide(els.hud, !game);
     hide(els['pause-button'], !game);
@@ -5841,8 +5935,11 @@ function createUI({ onAction = () => {}, onInputCancel = () => {} } = {}) {
     if (toast && typeof toast === 'object') toast = toast.text || toast.message;
     hide(els.toast, !game || !toast);
     setText(els.toast, typeof toast === 'string' ? toast : '');
-    const notice = typeof current.notice === 'string' ? current.notice : '';
+    const storageNotice = typeof current.notice === 'string' ? current.notice : '';
+    const nativeNotice = !touch && performance.now() < nativeNoticeUntil ? nativeNoticeText : '';
+    const notice = storageNotice || nativeNotice;
     hide(els.notice, !game || !notice);
+    setAttr(els.notice, 'aria-live', 'polite');
     setText(els.notice, notice);
 
     const view = viewFor(current);
@@ -6340,6 +6437,9 @@ const DISPLAY_BOUNDS = Object.freeze({
   physicsWidth: 412, physicsHeight: 244, margin: 14,
   localPhysicsWidth: 216, localPhysicsHeight: 160,
 });
+const DESKTOP_DISPLAY_BOUNDS = Object.freeze({
+  width: 640, height: 285, pixels: 160_000, cssPixelsPerCell: 3,
+});
 
 const good = value => typeof value === 'number' && Number.isFinite(value);
 const extent = value => good(value) && value > 0;
@@ -6361,16 +6461,36 @@ function meaningfulResize(a, b) {
     Math.abs(a.x - b.x) >= 2 || Math.abs(a.y - b.y) >= 2;
 }
 
-function logicalStage(rect, mobile, narrowDesktop = false) {
-  if (!mobile) return { w: narrowDesktop ? 224 : DISPLAY_BOUNDS.width, h: DISPLAY_BOUNDS.height };
+function logicalStage(rect, mobile) {
   if (!extent(rect?.width) || !extent(rect?.height) || rect.width < 2 || rect.height < 2) return null;
-  const hLimit = rect.height > rect.width ? DISPLAY_BOUNDS.portraitHeight : DISPLAY_BOUNDS.height;
-  const scale = Math.min(1, DISPLAY_BOUNDS.width / rect.width, hLimit / rect.height,
-    Math.sqrt(DISPLAY_BOUNDS.pixels / (rect.width * rect.height)));
-  return {
-    w: clamp(Math.floor(rect.width * scale), 1, DISPLAY_BOUNDS.width),
-    h: clamp(Math.floor(rect.height * scale), 1, hLimit),
-  };
+  const { width, height } = rect;
+  if (mobile) {
+    // Preserve the published portrait/landscape view and independent DPR cap.
+    const hLimit = height > width ? DISPLAY_BOUNDS.portraitHeight : DISPLAY_BOUNDS.height;
+    const scale = Math.min(1, DISPLAY_BOUNDS.width / width, hLimit / height,
+      Math.sqrt(DISPLAY_BOUNDS.pixels / (width * height)));
+    return {
+      w: clamp(Math.floor(width * scale), 1, DISPLAY_BOUNDS.width),
+      h: clamp(Math.floor(height * scale), 1, hLimit),
+    };
+  }
+  const cap = DESKTOP_DISPLAY_BOUNDS;
+  const scale = Math.min(1 / cap.cssPixelsPerCell, cap.width / width, cap.height / height,
+    Math.sqrt(cap.pixels / (width * height)));
+  const desiredW = width * scale, desiredH = height * scale;
+  // Round the common scale, not each axis against a different budget. If
+  // rounding up would exceed the cap, a neighboring integer pair still fits.
+  const dimensions = (n, upper) => [...new Set([Math.floor(n), Math.ceil(n)].map((x) => clamp(x, 1, upper)))];
+  let best = null, error = Infinity;
+  for (const w of dimensions(desiredW, cap.width)) for (const h of dimensions(desiredH, cap.height)) {
+    if (w * h > cap.pixels) continue;
+    const delta = Math.abs(w * height - h * width) / (h * width);
+    if (delta < error - 1e-9 || Math.abs(delta - error) <= 1e-9 && w * h > (best?.w ?? 0) * (best?.h ?? 0)) {
+      best = { w, h };
+      error = delta;
+    }
+  }
+  return best;
 }
 
 function hasClientAim(input) {
@@ -6406,19 +6526,20 @@ function resizeOrigin(origin, prior, next, focus, world) {
   };
 }
 
-function localPhysics(camera, player, world, mobile) {
+function localPhysics(camera, player, world) {
   const k = DISPLAY_BOUNDS;
-  const w = Math.min(k.physicsWidth, world.width, Math.max(mobile ? k.localPhysicsWidth : 1, camera.w + k.margin * 2));
-  const h = Math.min(k.physicsHeight, world.height, Math.max(mobile ? k.localPhysicsHeight : 1, camera.h + k.margin * 2));
-  const cx = mobile ? player.x + player.w / 2 : camera.x + camera.w / 2;
-  const cy = mobile ? player.y + player.h / 2 : camera.y + camera.h / 2;
+  const w = Math.min(k.physicsWidth, world.width, Math.max(k.localPhysicsWidth, camera.w + k.margin * 2));
+  const h = Math.min(k.physicsHeight, world.height, Math.max(k.localPhysicsHeight, camera.h + k.margin * 2));
+  // A wide view pinned at a world edge can place its midpoint far from the
+  // miner. Simulate near the miner, not the center of the painted panorama.
+  const cx = player.x + player.w / 2, cy = player.y + player.h / 2;
   return {
     x: clamp(Math.floor(cx - w / 2), 0, Math.max(0,world.width - w)),
     y: clamp(Math.floor(cy - h / 2), 0, Math.max(0,world.height - h)), w, h,
   };
 }
 
-return { DISPLAY_BOUNDS, screenViewport, meaningfulResize, logicalStage, hasClientAim, stageAim, resizeOrigin, localPhysics };
+return { DISPLAY_BOUNDS, DESKTOP_DISPLAY_BOUNDS, screenViewport, meaningfulResize, logicalStage, hasClientAim, stageAim, resizeOrigin, localPhysics };
 })();
 modules["input-buffer"] = (() => {
 // A pointer release may precede the next fixed simulation step. Latch short
@@ -6479,7 +6600,7 @@ const { createUI } = modules["ui"];
 const { createInvestigationUI } = modules["investigation-ui"];
 const { validateInvestigation } = modules["investigation"];
 const { SAVE_KEY, LEGACY_BACKUP_KEY, HOME_SITE, decodeSave, encodeSave } = modules["save"];
-const { screenViewport, meaningfulResize, logicalStage, hasClientAim, stageAim, resizeOrigin, localPhysics } = modules["viewport"];
+const { DISPLAY_BOUNDS, screenViewport, meaningfulResize, logicalStage, hasClientAim, stageAim, resizeOrigin, localPhysics } = modules["viewport"];
 const { InputBuffer } = modules["input-buffer"];
 const STEP = 1 / 60;
 const MAX_STEPS = 5;
@@ -6554,18 +6675,21 @@ function boot() {
   const shell = canvas.closest('#game-shell');
   const touchHint = (desktop, touch) => shell?.classList.contains('touch-ui') ? touch : desktop;
   const rootStyle = document.documentElement.style;
-  const narrowDesktop = window.matchMedia('(max-width: 600px) and (orientation: portrait)');
+  const narrowTitle = window.matchMedia('(max-width: 600px) and (orientation: portrait)');
   const markStage = () => { stageNeedsResize = true; };
   const markViewport = () => { viewportNeedsSync = stageNeedsResize = true; };
-  let sceneMobile = false;
+  let sceneMobile = false, canvasLayout = '';
   let stageNeedsResize = true, viewportNeedsSync = true;
   let viewportWritten = null, viewportAtInput = null, stageAtInput = null, sampledRect = null;
 
   function adaptStage() {
-    const mobile = !!shell?.matches('.touch-ui[data-screen="game"]');
+    const liveLayout = shell?.getAttribute('data-screen') === 'game';
+    const mobile = liveLayout && shell.classList.contains('touch-ui');
     const modeChanged = mobile !== sceneMobile;
+    const layout = liveLayout ? mobile ? 'mobile' : 'desktop' : 'title';
     sceneMobile = mobile;
-    if (modeChanged) stageNeedsResize = true;
+    if (modeChanged || layout !== canvasLayout) stageNeedsResize = true;
+    canvasLayout = layout;
     let resetHeld = false;
     if (viewportNeedsSync) {
       viewportNeedsSync = false;
@@ -6582,7 +6706,9 @@ function boot() {
     if (!stageNeedsResize) return false;
     stageNeedsResize = false;
     const rect = sampledRect = canvas.getBoundingClientRect();
-    const size = logicalStage(rect, sceneMobile, narrowDesktop.matches);
+    const size = layout === 'title'
+      ? { w: narrowTitle.matches ? 224 : DISPLAY_BOUNDS.width, h: DISPLAY_BOUNDS.height }
+      : logicalStage(rect, sceneMobile);
     if (size) {
       const snapshot = { width: rect.width, height: rect.height, x: rect.left, y: rect.top };
       const changedStage = meaningfulResize(stageAtInput, snapshot);
@@ -6616,9 +6742,14 @@ function boot() {
   window.screen?.orientation?.addEventListener?.('change', markViewport);
   window.visualViewport?.addEventListener?.('resize', markViewport, { passive: true });
   window.visualViewport?.addEventListener?.('scroll', markViewport, { passive: true });
-  document.addEventListener('fullscreenchange', markViewport);
-  if (typeof narrowDesktop.addEventListener === 'function') narrowDesktop.addEventListener('change', markStage);
-  else narrowDesktop.addListener?.(markStage);
+  document.addEventListener('fullscreenchange', () => {
+    markViewport();
+    // Unlike an ordinary desktop resize, a native presentation-mode switch
+    // cancels held input and queued taps, but not the world, actor or save.
+    if (screen === 'game' && !sceneMobile) clearInput();
+  });
+  if (typeof narrowTitle.addEventListener === 'function') narrowTitle.addEventListener('change', markStage);
+  else narrowTitle.addListener?.(markStage);
   const stageObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(markStage) : null;
   stageObserver?.observe(canvas);
   adaptStage();
@@ -7078,7 +7209,7 @@ function boot() {
     }
     // Liquids and loose material move at 30 Hz; collisions and controls run at 60 Hz.
     if (simTick % 2 === 0) {
-      const physics = world.step(localPhysics(camera, engine.player, world, sceneMobile));
+      const physics = world.step(localPhysics(camera, engine.player, world));
       if (Array.isArray(physics)) for (const event of physics) handleEvent(event);
     }
     if (simTick % 480 === 0) scheduleSave();
@@ -7103,8 +7234,8 @@ function boot() {
     };
   }
 
-  function render(now, dt) {
-    followCamera(false, dt);
+  function render(now, dt, keepResizeAnchor = false) {
+    if (!keepResizeAnchor) followCamera(false, dt);
     const data = state(now);
     ctx.fillStyle = '#161221';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -7152,7 +7283,7 @@ function boot() {
       }
       if (!sceneMobile || resized || now - lastPaint >= MOBILE_DRAW_INTERVAL) {
         const drawDt = Number.isFinite(lastPaint) ? Math.min(0.12, Math.max(0, (now - lastPaint) / 1000)) : dt;
-        render(now, drawDt);
+        render(now, drawDt, resized && canvasLayout === 'desktop');
         lastPaint = now;
       }
       requestAnimationFrame(frame);
