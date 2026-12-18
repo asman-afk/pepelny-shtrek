@@ -1775,6 +1775,14 @@ body:has(#game-shell[data-screen="game"]:not(.touch-ui)) {
 }
 .story-nav-status > span { font-weight: 750; color: #a0e7cf; }
 .story-nav-status > strong { font-weight: 640; }
+.story-nav-status[data-state="travel"] {
+  width: max-content;
+  max-width: min(440px, 68%);
+}
+.story-nav-status[data-state="travel"] > strong {
+  flex: 1 0 100%;
+  overflow-wrap: anywhere;
+}
 .story-nav-status[data-state="unknown"] { border-color: #7f7464; background: #262322ef; color: #f1ded0; }
 .story-nav-status[data-state="unknown"] > span { color: #e6cdab; }
 .story-nav-arrow {
@@ -1818,6 +1826,8 @@ body:has(#game-shell[data-screen="game"]:not(.touch-ui)) {
 .story-arrows-toggle[aria-checked="true"] > b { border-color: #7cbea9; color: #d6f8e9; background: #285045; }
 .story-nav-setting p { margin: 5px 0 0; color: var(--subtle); font-size: 12px; line-height: 1.4; }
 .sealed-samples-note { margin: 8px 0 0; color: var(--subtle); font-size: 12px; }
+.atlas-instructions { margin: 7px 0 9px; color: var(--subtle); font-size: 12px; line-height: 1.4; }
+#game-shell:not(.touch-ui) ~ #dialog-layer .atlas-instructions { font-size: var(--desk-modal-small, 14px); }
 .atlas-pin[data-state="available"] { color: #c5b5bd; }
 .atlas-row[data-state="available"] span { color: var(--subtle); }
 .atlas-row[data-state="visited"] small { color: var(--teal); }
@@ -1829,6 +1839,14 @@ body:has(#game-shell[data-screen="game"]:not(.touch-ui)) {
   transform: none;
   max-width: min(44%, 164px);
   font-size: 11px;
+}
+#game-shell.touch-ui[data-screen="game"] .story-nav-status[data-state="travel"] {
+  max-width: min(296px, calc(100% - max(8px, var(--edge-left)) - max(8px, var(--edge-right))));
+}
+@media (orientation: landscape) {
+  #game-shell.touch-ui[data-screen="game"] .story-nav-status[data-state="travel"] {
+    max-width: min(296px, 46%);
+  }
 }
 #game-shell.touch-ui[data-screen="game"] #extract-status:not([hidden]) ~ .story-nav .story-nav-status {
   bottom: calc(var(--edge-bottom) + var(--stick-size) + 54px);
@@ -1847,9 +1865,31 @@ body:has(#game-shell[data-screen="game"]:not(.touch-ui)) {
 }
 
 @media (orientation: portrait), (max-width: 547px) {
+  #game-shell.touch-ui[data-screen="game"] .story-nav-status[data-state="travel"] {
+    bottom: calc(var(--edge-bottom) + max(var(--stick-size),
+      var(--action-size) + var(--utility-size) + var(--action-gap)) + 8px);
+  }
   #game-shell.touch-ui[data-screen="game"] #shop-prompt:not([hidden]) ~ .story-nav .story-nav-status {
     bottom: calc(var(--edge-bottom) + max(var(--stick-size) + 56px,
       var(--action-size) + var(--utility-size) + 2 * var(--action-gap) + 49px));
+  }
+}
+/* Keep the route card in the free space between touch controls on short screens. */
+@media (orientation: landscape) and (min-width: 548px) and (max-height: 350px) {
+  #game-shell.touch-ui[data-screen="game"] .story-nav-status[data-state="travel"],
+  #game-shell.touch-ui[data-screen="game"] #extract-status:not([hidden]) ~ .story-nav .story-nav-status[data-state="travel"] {
+    left: calc(var(--edge-left) + var(--stick-size) + var(--action-gap));
+    right: calc(var(--edge-right) + 3 * var(--action-size) + 3 * var(--action-gap));
+    bottom: var(--edge-bottom);
+    width: auto;
+    max-width: 296px;
+    margin-inline: auto;
+  }
+  #game-shell.touch-ui[data-screen="game"] #shop-prompt:not([hidden]) ~ .story-nav .story-nav-status[data-state="travel"] {
+    bottom: calc(var(--edge-bottom) + 52px);
+  }
+  #game-shell.touch-ui[data-screen="game"] #shop-prompt:not([hidden]) ~ #extract-status:not([hidden]) ~ .story-nav .story-nav-status[data-state="travel"] {
+    bottom: calc(var(--edge-bottom) + var(--stick-size) + 54px);
   }
 }
 #game-shell.touch-ui[data-screen="game"] .story-nav-arrow > span {

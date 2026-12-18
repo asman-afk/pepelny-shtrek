@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#151116">
-  <meta name="description" content="Подземный рогалик: одиннадцать районов пепельной планеты, добыча руды и дело пропавшей смены.">
+  <meta name="description" content="Добывай руду, исследуй одиннадцать районов и раскрой дело пропавшей смены.">
   <title>Пепельный штрек · Планета пепла</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiIgc2hhcGUtcmVuZGVyaW5nPSJjcmlzcEVkZ2VzIj4KICA8cGF0aCBmaWxsPSIjMjMxYTIzIiBkPSJNMCA0aDRWMGgyNHY0aDR2MjRoLTR2NEg0di00SDBaIi8+CiAgPHBhdGggZmlsbD0iIzQzMzAzYSIgZD0iTTQgMmgyNHYySDR6bS0yIDJoMnYyNEgyem0yNiAwaDJ2MjRoLTJ6TTQgMjhoMjR2Mkg0eiIvPgogIDxwYXRoIGZpbGw9IiNmZmIwNjAiIGQ9Ik04IDEyaDRWOGgyVjZoNHYyaDJ2NGg0djEyaC0zdjJIMTF2LTJIOFptNiAwaDR2LTJoLTRaIi8+CiAgPHBhdGggZmlsbD0iIzhjNTI0OSIgZD0iTTEwIDE0aDEydjhIMTB6Ii8+CiAgPHBhdGggZmlsbD0iI2ZmZGViMCIgZD0iTTE1IDEzaDN2NWgydjRoLTd2LTRoMnoiLz4KICA8cGF0aCBmaWxsPSIjZmZjMjdjIiBkPSJNMTIgMjRoOHYyaC04eiIvPgo8L3N2Zz4K">
-  <link rel="stylesheet" href="./style.css?v=f4c9addce">
+  <link rel="stylesheet" href="./style.css?v=6b21ad1bf">
 
 
 
@@ -50,11 +50,11 @@
     </header>
 
     <section id="hud" class="hud" aria-label="Состояние шахтёра" hidden>
-      <div class="gauge gauge-hp"><div class="gauge-line"><span>Корпус</span><strong id="hud-hp">100 / 100</strong></div><div id="hp-meter" class="meter" role="progressbar" aria-label="Корпус" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"><i></i></div></div>
+      <div class="gauge gauge-hp"><div class="gauge-line"><span>Здоровье</span><strong id="hud-hp">100 / 100</strong></div><div id="hp-meter" class="meter" role="progressbar" aria-label="Здоровье" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"><i></i></div></div>
       <div class="gauge gauge-bag"><div class="gauge-line"><span>Рюкзак</span><strong id="hud-bag">0 / 0</strong></div><div id="bag-meter" class="meter" role="progressbar" aria-label="Место в рюкзаке" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i></div></div>
       <div class="gauge gauge-readout"><div class="gauge-line"><span>Глубина</span><strong id="hud-depth">0 м</strong></div><div class="gauge-line"><span>Монеты</span><strong id="hud-coins">0</strong></div></div>
       <div class="gauge gauge-pulse"><div class="gauge-line"><span>Импульс</span><strong id="hud-pulse">Готов</strong></div><div id="pulse-meter" class="meter" role="progressbar" aria-label="Заряд импульса" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"><i></i></div></div>
-      <div class="gauge gauge-debt"><div class="gauge-line"><span id="hud-goal-label">Выкуп</span><strong id="hud-goal">0 / 0</strong></div><div id="goal-meter" class="meter" role="progressbar" aria-label="Взнос на выкуп" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i></div></div>
+      <div class="gauge gauge-debt"><div class="gauge-line"><span id="hud-goal-label">Выкуп</span><strong id="hud-goal">0 / 0</strong></div><div id="goal-meter" class="meter" role="progressbar" aria-label="Фонд выкупа" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i></div></div>
     </section>
 
     <div class="play-layout">
@@ -65,7 +65,7 @@
           <div class="title-content">
             <p class="kicker"><span></span> ПЛАНЕТА ПОД ПЕПЛОМ</p>
             <h1 id="hero-title">Пепельный<br><em>штрек</em></h1>
-            <p class="hero-copy">Одиннадцать районов, исчезнувшая смена и шахта, которую предстоит выкупить.</p>
+            <p class="hero-copy">Добудь руду и разыщи следы смены, которую вычеркнули из журнала.</p>
             <div class="hero-actions">
               <button id="start-button" class="button primary" type="button" data-action="start"><span id="start-label">Спуститься</span><b aria-hidden="true">↓</b></button>
               <button class="button quiet" type="button" data-local="help">Как играть</button>
@@ -79,8 +79,8 @@
         <div id="notice" class="notice" hidden></div>
         <button type="button" id="shop-prompt" class="shop-prompt" data-control="interact" hidden><kbd>E</kbd> <span id="interaction-label">Мастерская</span><span class="prompt-arrow" aria-hidden="true">↑</span></button>
         <div id="extract-status" class="extract-status" aria-label="Состояние бурения" hidden>
-          <div class="extract-caption"><span id="extract-mode">ВЫЕМКА</span><strong id="extract-label"></strong></div>
-          <div id="extract-meter" class="meter" role="progressbar" aria-label="Извлечение породы" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i></div>
+          <div class="extract-caption"><span id="extract-mode">ДОБЫЧА</span><strong id="extract-label"></strong></div>
+          <div id="extract-meter" class="meter" role="progressbar" aria-label="Ход бурения" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i></div>
         </div>
         <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
         <div id="story-nav" class="story-nav" hidden>
@@ -97,7 +97,7 @@
       </div>
 
       <section id="touch-pad" class="touch-pad" aria-label="Сенсорное управление" hidden>
-        <div id="touch-joystick" class="touch-joystick" data-touch-stick role="group" aria-label="Джойстик: ход и прицеливание">
+        <div id="touch-joystick" class="touch-joystick" data-touch-stick role="group" aria-label="Джойстик: движение и направление бура">
           <svg class="joystick-guide" viewBox="0 0 100 100" aria-hidden="true">
             <circle cx="50" cy="50" r="37" fill="none" stroke="currentColor" stroke-dasharray="1.5 4"/>
             <path d="m44 18 6-4 6 4m-12 64 6 4 6-4M18 44l-4 6 4 6m64-12 4 6-4 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -105,13 +105,13 @@
           <span id="joystick-thumb" class="joystick-thumb" data-touch-knob aria-hidden="true"><i></i></span>
         </div>
         <div class="touch-tools" role="group" aria-label="Движение и бурение">
-          <button class="touch-key tool-key touch-break" type="button" data-control="clear" aria-label="Пробой: быстро бурить породу, не трогая руду"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 3l5 5-5 5M7 3l5 5-5 5M12 4l3 4-3 4" stroke="currentColor" fill="none" stroke-width="1.7"/></svg><small>Пробой</small></button>
+          <button class="touch-key tool-key touch-break" type="button" data-control="clear" aria-label="Пробой: расчистить породу, сохранив жилы"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 3l5 5-5 5M7 3l5 5-5 5M12 4l3 4-3 4" stroke="currentColor" fill="none" stroke-width="1.7"/></svg><small>Пробой</small></button>
           <button class="touch-key tool-key touch-jump" type="button" data-control="jump" aria-label="Прыгнуть"><b aria-hidden="true">↑</b><small>Прыжок</small></button>
           <button class="touch-key tool-key touch-drill" type="button" data-control="drill" aria-label="Бурить"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 6h6v4H2zM8 4l7 4-7 4z" fill="currentColor"/><path d="M3 8v6h3v-3" stroke="currentColor" fill="none" stroke-width="2"/></svg><small>Бур</small></button>
         </div>
         <div class="touch-utilities" role="group" aria-label="Импульс и маяк">
           <button class="touch-key tool-key touch-pulse" type="button" data-control="pulse" aria-label="Импульс"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M0 9h4l2-5 3 9 2-4h5" fill="none" stroke="currentColor" stroke-width="1.7"/></svg><small id="touch-pulse-label">Импульс</small></button>
-          <button class="touch-key tool-key touch-recall" type="button" data-control="recall" aria-label="Маяк: домой"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 5h8M6 8h4M8 9v5M4 14h8M2 4l-1-2m13 2 1-2M8 3V0" stroke="currentColor" stroke-width="1.5" fill="none"/></svg><small id="touch-recall-label">Маяк</small></button>
+          <button class="touch-key tool-key touch-recall" type="button" data-control="recall" aria-label="Маяк: вернуться к последнему подъёмнику"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 5h8M6 8h4M8 9v5M4 14h8M2 4l-1-2m13 2 1-2M8 3V0" stroke="currentColor" stroke-width="1.5" fill="none"/></svg><small id="touch-recall-label">Маяк</small></button>
         </div>
       </section>
     </div>
@@ -120,7 +120,7 @@
 
     <footer class="footer">
       <span class="archive-code"><i></i> <span>НЕЗАВИСИМАЯ ШАХТНАЯ СВЯЗЬ</span></span>
-      <div id="keyboard-strip" class="keyboard-strip" aria-label="Быстрые клавиши" hidden>
+      <div id="keyboard-strip" class="keyboard-strip" aria-label="Клавиши управления" hidden>
         <span><kbd>A</kbd><kbd>D</kbd> ход</span>
         <span><kbd>W</kbd> прыжок</span>
         <span><kbd>F</kbd> бур</span><span class="keyboard-break"><kbd>Shift</kbd><kbd>F</kbd> пробой</span>
@@ -144,9 +144,9 @@
             <div class="section-heading"><h3>Добыча</h3><span id="market-bag">0 / 0</span></div>
             <ul id="inventory" class="inventory" aria-label="Добыча в рюкзаке"></ul>
             <button class="button primary wide" id="sell-button" type="button" data-action="sell-all">Продать всё <b id="sell-value"></b></button>
-            <div class="market-balance"><span>Твой баланс</span><strong id="market-coins">0</strong></div>
-            <p id="sealed-samples-note" class="sealed-samples-note" hidden>Запечатанные пробы хранятся отдельно и не продаются.</p>
-            <div id="market-assay" class="market-assay" hidden><strong id="assay-label">Пробирная премия</strong><p id="assay-info"></p></div>
+            <div class="market-balance"><span>Кошелёк</span><strong id="market-coins">0</strong></div>
+            <p id="sealed-samples-note" class="sealed-samples-note" hidden>Пробы для расследования хранятся отдельно. «Продать всё» их не затронет.</p>
+            <div id="market-assay" class="market-assay" hidden><strong id="assay-label">Премия за смешанную партию</strong><p id="assay-info"></p></div>
           </div>
           <div class="gear">
             <div class="section-heading"><h3>Улучшения</h3></div>
@@ -154,17 +154,17 @@
           </div>
         </div>
         <div id="company-row" class="market-operation">
-          <div><h3>Выкупить шахту</h3><p id="company-note">Заверши расследование и собери взнос.</p><p id="company-progress"></p></div>
+          <div><h3>Выкупить компанию</h3><p id="company-note">Заверши расследование, чтобы пополнить фонд выкупа.</p><p id="company-progress"></p></div>
           <button class="button primary" id="company-button" type="button" data-action="buy-company">Выкупить <b id="company-price"></b></button>
         </div>
         <div id="new-mine-row" class="market-operation">
-          <div><h3 id="new-mine-title">Новая шахта</h3><p id="new-mine-note">Порода и залы обновятся, накопления останутся.</p></div>
+          <div><h3 id="new-mine-title">Новая шахта</h3><p id="new-mine-note">Карта изменится. Монеты и снаряжение останутся.</p></div>
           <button class="button secondary" id="new-mine-button" type="button" data-action="next-mine">Открыть</button>
         </div>
       </section>
 
       <section data-panel="pause" hidden>
-        <p class="dialog-copy">Бур остановлен. Можно перевести дух.</p>
+        <p class="dialog-copy">Спуск на паузе. Шахта подождёт.</p>
         <div class="dialog-actions">
           <button type="button" class="button primary" data-action="togglePause">Продолжить</button>
           <button type="button" class="button secondary" data-action="toggle-mute" id="pause-sound">Звук включён</button>
@@ -177,13 +177,13 @@
             role="switch" aria-checked="false" aria-describedby="story-arrows-help" data-action="toggle-story-arrows">
             <span>Стрелки к сюжетным целям</span><b id="story-arrows-value" aria-hidden="true">Выкл.</b>
           </button>
-          <p id="story-arrows-help">Подсказывают направление к текущей известной цели, но не прокладывают путь сквозь породу.</p>
+          <p id="story-arrows-help">Показывают направление к известной цели. Если она в другом районе, подскажут, где и как пересесть.</p>
         </div>
         <button id="reset-button" class="text-button danger" type="button" data-local="reset" hidden>Сбросить сохранение</button>
       </section>
 
       <section data-panel="reset" hidden>
-        <p class="dialog-copy">Монеты, улучшения, пройденные шахты и найденные воспоминания удалятся из этого браузера.</p>
+        <p class="dialog-copy">Из этого браузера исчезнут монеты, снаряжение и весь прогресс расследования. Отменить удаление нельзя.</p>
         <div class="dialog-actions">
           <button class="button primary" type="button" data-local="close">Не удалять</button>
           <button class="button secondary danger-button" type="button" data-action="reset">Удалить сохранение</button>
@@ -196,25 +196,26 @@
       </section>
 
       <section data-panel="finale" hidden>
-        <p class="dialog-copy">Списки смены восстановлены, права на шахты выкуплены. Атлас не заканчивается на последней странице: впереди новые спуски.</p>
+        <p class="dialog-copy">Архив открыт, компания под твоим контролем. Теперь можно спускаться в новые шахты.</p>
         <div class="finale-stat"><span>Заработано за все спуски</span><strong id="finale-earned">0 монет</strong></div>
         <div class="dialog-actions"><button class="button primary" type="button" data-action="start-endless">В бесконечную шахту <b aria-hidden="true">↓</b></button></div>
       </section>
 
       <section data-panel="atlas" hidden>
         <div class="atlas-overview">
-          <div><span class="micro-label">КАРТОГРАФИЯ / АШ–01</span><h3>Места посадки</h3></div>
-          <div class="atlas-scale"><strong id="atlas-size">65 536 × 16 384</strong><span id="atlas-count">0 / 11 посещено</span></div>
+          <div><span class="micro-label">КАРТОГРАФИЯ / АШ–01</span><h3>Районы планеты</h3></div>
+          <div class="atlas-scale"><strong id="atlas-size">65 536 × 16 384</strong><span id="atlas-count">Посещено: 0 из 11</span></div>
         </div>
-        <div id="atlas-chart" class="atlas-chart" aria-label="Карта планеты, точки посадки">
+        <div id="atlas-chart" class="atlas-chart" aria-label="Карта районов и подъёмников">
           <div id="atlas-zones" class="atlas-zones" aria-hidden="true"></div>
           <div id="atlas-pins" class="atlas-pins"></div>
           <span class="atlas-coordinate origin" aria-hidden="true">0</span>
           <span class="atlas-coordinate edge" aria-hidden="true" id="atlas-edge"></span>
         </div>
         <p class="map-key"><span><i></i> Посещён</span><span><i></i> Ты здесь</span><span><i></i> Не посещён</span></p>
+        <p class="atlas-instructions">У подъёмника выбери район и нажми «Перейти».</p>
         <div class="atlas-catalog">
-          <ul id="atlas-list" class="atlas-list" aria-label="Районы и места посадки"></ul>
+          <ul id="atlas-list" class="atlas-list" aria-label="Районы планеты"></ul>
           <div id="site-card" class="site-card">
             <p id="site-state" class="micro-label"></p>
             <h3 id="site-title"></h3>
@@ -238,25 +239,26 @@
       </section>
 
       <section data-panel="help" hidden>
-        <p class="dialog-copy">Добывай руду, возвращайся на поверхность и продавай её в мастерской. На выручку улучшай снаряжение или копи на выкуп шахты.</p>
+        <p class="dialog-copy">Продавай добычу в мастерской у подъёмника, а монеты трать на снаряжение. Фонд выкупа пополняется отдельно, за главы расследования.</p>
         <dl class="controls-list">
           <div><dt><kbd>A</kbd> <kbd>D</kbd> или <kbd>←</kbd> <kbd>→</kbd></dt><dd>Движение</dd></div>
           <div><dt><kbd>W</kbd> <kbd>↑</kbd> <kbd>Пробел</kbd></dt><dd>Прыжок</dd></div>
-          <div><dt><kbd>Мышь</kbd> или <kbd>F</kbd></dt><dd>Удерживай, чтобы извлекать руду</dd></div>
-          <div><dt><kbd>Shift</kbd> + бур</dt><dd>Быстрый пробой. Жилы остаются в породе</dd></div>
+          <div><dt><kbd>Мышь</kbd> или <kbd>F</kbd></dt><dd>Удерживай, чтобы бурить и собирать руду</dd></div>
+          <div><dt><kbd>Shift</kbd> + бур</dt><dd>Быстрый пробой: убирает породу, оставляет жилы</dd></div>
           <div><dt><kbd>S</kbd> или <kbd>↓</kbd></dt><dd>Направить бур вниз</dd></div>
-          <div><dt><kbd>Q</kbd></dt><dd>Импульс</dd></div>
-          <div><dt><kbd>R</kbd></dt><dd>Маяк на поверхность</dd></div>
-          <div><dt><kbd>E</kbd></dt><dd>Действие у вывески или сюжетной точки</dd></div>
-          <div><dt><kbd>M</kbd> <kbd>J</kbd></dt><dd>Атлас планеты и журнал улик</dd></div>
+          <div><dt><kbd>Q</kbd></dt><dd>Импульс: ударная волна</dd></div>
+          <div><dt><kbd>R</kbd></dt><dd>Маяк: вернуться к последнему подъёмнику с грузом</dd></div>
+          <div><dt><kbd>E</kbd></dt><dd>Открыть мастерскую, поговорить или осмотреть объект рядом</dd></div>
+          <div><dt><kbd>M</kbd></dt><dd>Атлас. Для перехода подойди к подъёмнику, выбери район и нажми «Перейти»</dd></div>
+          <div><dt><kbd>J</kbd></dt><dd>Журнал: текущая задача и найденные улики</dd></div>
           <div><dt><kbd>Esc</kbd></dt><dd>Пауза</dd></div>
         </dl>
-        <p id="touch-hint" class="help-touch">На телефоне веди джойстик слева, чтобы двигаться и задавать направление. Справа удерживай «Бур» для добычи или «Пробой» для расчистки без сбора руды. Отдельные кнопки включают импульс и маяк. Мастерская и сюжетные точки открываются кнопкой на поле; атлас и журнал находятся сверху.</p>
+        <p id="touch-hint" class="help-touch">Двигайся джойстиком слева. Чтобы бурить под собой, отклони его вниз и удерживай «Бур». Можно также удерживать палец на породе, чтобы прицелиться и бурить. «Пробой» расчищает камень, оставляя жилы. Импульс и маяк срабатывают после отпускания кнопки. Мастерская открывается кнопкой на поле. Атлас и журнал находятся вверху.</p>
         <div class="dialog-actions"><button type="button" class="button primary" data-local="close">Понятно</button></div>
       </section>
     </section>
   </div>
 
-  <script defer src="./game.js?v=62c546a94"></script>
+  <script defer src="./game.js?v=aad05df5c"></script>
 </body>
 </html>
